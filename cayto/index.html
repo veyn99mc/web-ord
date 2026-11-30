@@ -71,6 +71,7 @@
 .srow .stabs{flex:1;text-align:center;min-width:0;padding:0 6px}
 .srow .spill{display:inline-block;background:#f4f4f5;border:1px solid #e7e7ea;color:#222;font-size:11px;font-weight:600;border-radius:999px;padding:2px 8px;white-space:nowrap;vertical-align:middle;font-family:inherit;cursor:pointer;margin:1px 0}
 .srow .spill:active{background:#d9e8dd;border-color:#a8d1b4}
+.srow .spill.done{background:#171717;border-color:#171717;color:#fff}
 .mrow{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.85fr) minmax(0,.95fr) 32px;gap:5px;margin-bottom:6px}
 .mrow input{padding:9px;border:1px solid var(--line);border-radius:9px;background:#fff;width:100%;min-width:0;font-size:13px}
 .mrow .mdel{border:1px solid var(--line);background:#fff;border-radius:9px;color:var(--red);font-size:16px;padding:0}
@@ -117,7 +118,7 @@
 
 <div class="overlay" id="sumSheet"><div class="sheet">
 <div class="sheethead"><h2 id="sumTitle">Tổng hợp món chưa lên</h2><button class="close" data-close="sumSheet">×</button></div>
-<p class="hint" style="margin:0 0 8px">Bấm vào số bàn để đánh dấu món đó của bàn đã lên.</p>
+<p class="hint" style="margin:0 0 8px">Bấm số bàn: đánh dấu món đó đã lên · bấm lại nút đen: thu hồi.</p>
 <div id="sumList"></div>
 </div></div>
 
@@ -268,15 +269,15 @@ $('edDelete').onclick=()=>{const t=S.tables.find(x=>x.id===$('edId').value);if(!
 // ---------- Summary ----------
 $('sumBtn').onclick=()=>{
  const map=new Map();
- areaTables().forEach(t=>t.lines.forEach(l=>{if(l.done)return;const k=l.name+'|'+(Number(l.price)||0);const cur=map.get(k)||{name:l.name,price:Number(l.price)||0,qty:0,tabs:[]};cur.qty+=Number(l.qty)||0;if(!cur.tabs.includes(t.name))cur.tabs.push(t.name);map.set(k,cur)}));
+ areaTables().forEach(t=>t.lines.forEach(l=>{const k=l.name+'|'+(Number(l.price)||0);const cur=map.get(k)||{name:l.name,price:Number(l.price)||0,qty:0,tabs:[],dtabs:[]};if(l.done){if(!cur.dtabs.includes(t.name))cur.dtabs.push(t.name)}else{cur.qty+=Number(l.qty)||0;if(!cur.tabs.includes(t.name))cur.tabs.push(t.name)}map.set(k,cur)}));
  const mrank={},mcat={},mhide={};S.menu.forEach((m,i)=>{if(!(m.name in mrank)){mrank[m.name]=i;mcat[m.name]=m.cat}if(m.hidePrice)mhide[m.name]=1});
  const PALETTE=['#2563eb','#dc2626','#059669','#d97706','#7c3aed','#db2777','#0891b2','#65a30d','#ea580c','#0f766e','#9333ea','#b45309'];
  const colorOf=n=>PALETTE[((mrank[n]??[...n].reduce((s,c)=>s+c.charCodeAt(0),0)))%PALETTE.length];
- const rows=[...map.values()].sort((a,b)=>{const cg=n=>mcat[n]==='bia'?2:mcat[n]==='khac'?1:0;const ca=cg(a.name),cb=cg(b.name);if(ca!==cb)return ca-cb;const ra=mrank[a.name]??1e6,rb=mrank[b.name]??1e6;if(ra!==rb)return ra-rb;if(a.price!==b.price)return a.price-b.price;return b.qty-a.qty});
+ const rows=[...map.values()].sort((a,b)=>{const qa=a.qty>0?0:1,qb=b.qty>0?0:1;if(qa!==qb)return qa-qb;const cg=n=>mcat[n]==='bia'?2:mcat[n]==='khac'?1:0;const ca=cg(a.name),cb=cg(b.name);if(ca!==cb)return ca-cb;const ra=mrank[a.name]??1e6,rb=mrank[b.name]??1e6;if(ra!==rb)return ra-rb;if(a.price!==b.price)return a.price-b.price;return b.qty-a.qty});
  $('sumTitle').textContent='Tổng hợp món chưa lên · '+AREAS[area];
- $('sumList').innerHTML=rows.length?rows.map(r=>`<div class="srow"><span style="color:${colorOf(r.name)};font-weight:700">${esc(r.name)}${r.price&&!mhide[r.name]?' '+r.price:''}</span><span class="stabs">${r.tabs.map(x=>`<button type="button" class="spill" data-sname="${esc(r.name)}" data-sprice="${r.price}" data-stab="${esc(x)}">${esc(x)}</button>`).join(' ')}</span><b>×${r.qty}</b></div>`).join(''):'<div class="empty"><b>Không còn món nào chờ lên</b><p>Tất cả món của '+AREAS[area]+' đã lên hết.</p></div>';
+ $('sumList').innerHTML=rows.length?rows.map(r=>`<div class="srow"><span style="color:${colorOf(r.name)};font-weight:700">${esc(r.name)}${r.price&&!mhide[r.name]?' '+r.price:''}</span><span class="stabs">${r.tabs.map(x=>`<button type="button" class="spill" data-sname="${esc(r.name)}" data-sprice="${r.price}" data-stab="${esc(x)}" data-sact="mark">${esc(x)}</button>`).join(' ')}${r.dtabs.length?(r.tabs.length?' ':'')+r.dtabs.map(x=>`<button type="button" class="spill done" data-sname="${esc(r.name)}" data-sprice="${r.price}" data-stab="${esc(x)}" data-sact="undo">${esc(x)}</button>`).join(' '):''}</span><b>×${r.qty}</b></div>`).join(''):'<div class="empty"><b>Không còn món nào chờ lên</b><p>Tất cả món của '+AREAS[area]+' đã lên hết.</p></div>';
  modal('sumSheet',true)};
-$('sumList').addEventListener('click',e=>{const b=e.target.closest('[data-stab]');if(!b)return;const t=S.tables.find(x=>x.area===area&&x.name===b.dataset.stab);if(!t)return;let changed=false;t.lines.forEach(l=>{if(!l.done&&l.name===b.dataset.sname&&(Number(l.price)||0)===Number(b.dataset.sprice)){l.done=true;changed=true}});if(changed){persist();render();$('sumBtn').click()}});
+$('sumList').addEventListener('click',e=>{const b=e.target.closest('[data-stab]');if(!b)return;const t=S.tables.find(x=>x.area===area&&x.name===b.dataset.stab);if(!t)return;const undo=b.dataset.sact==='undo';if(undo&&!confirm('Thu hồi “'+b.dataset.sname+'” của bàn '+b.dataset.stab+' — đánh dấu CHƯA lên lại?'))return;let changed=false;t.lines.forEach(l=>{if(l.name===b.dataset.sname&&(Number(l.price)||0)===Number(b.dataset.sprice)&&l.done===undo){l.done=!undo;changed=true}});if(changed){persist();render();$('sumBtn').click()}});
 // ---------- Menu manage ----------
 function parsePrices(v){return [...new Set(String(v||'').split(/[^0-9]+/).map(x=>Number(x)).filter(x=>x>0))].sort((a,b)=>a-b)}
 function renderMenu(){
