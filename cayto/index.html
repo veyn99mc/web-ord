@@ -142,9 +142,10 @@ const AREAS={small:'Quán nhỏ',yard:'Quán sân'};
 const DEFQ=[{label:'+1',n:1},{label:'+2',n:2},{label:'+3',n:3},{label:'+5',n:5},{label:'+10',n:10}];
 const BEERQ=[{label:'+1',n:1},{label:'+5',n:5},{label:'12 lon',n:12},{label:'1 thùng',n:24}];
 const RCQ=[{label:'+1',n:1},{label:'+2',n:2},{label:'+3',n:3},{label:'+4',n:4}];
+const BRQ=[{label:'+1',n:1},{label:'+2',n:2}];
 function seedMenu(){let n=0;const m=(name,cat,prices,qtys)=>({id:'m'+(++n),name,cat,prices,qtys:qtys||null});return[
  m('Luộc','mon',[120,150,200]),m('Lẩu','mon',[150,200]),m('Nướng','mon',[120,150,200]),m('Quay','mon',[150,200]),m('Chiên','mon',[120,150,200]),m('Mận','mon',[120,150,200]),m('Xào','mon',[120,150,200]),m('Dồi','mon',[]),m('Canh Măng','mon',[120]),m('Tô Măng','mon',[50]),m('Thêm Lẩu','mon',[100,120,150]),m('Rượu chuối','mon',[20],RCQ),
- m('Ca trà đá','khac',[]),m('Ly rượu','khac',[]),m('Rượu táo mèo','khac',[30]),m('Nước ngọt','khac',[15]),{id:'m-bd',name:'Bánh đa',cat:'khac',prices:[20],qtys:null,hidePrice:true},
+ m('Rượu táo mèo','khac',[30]),m('Nước ngọt','khac',[15]),{id:'m-bd',name:'Bánh đa',cat:'khac',prices:[20],qtys:null,hidePrice:true},m('Bún','khac',[10],BRQ),m('Rau má','khac',[15],BRQ),
  m('Bia Sài Gòn','bia',[],BEERQ),m('Bia Tiger','bia',[],BEERQ),m('Bia Heineken','bia',[],BEERQ),m('Bia 333','bia',[],BEERQ),m('Bia Larue','bia',[],BEERQ),m('Tiger nâu','bia',[],BEERQ),m('Tiger bạc lùn','bia',[],BEERQ),m('Tiger cao','bia',[],BEERQ),m('Tiger êm','bia',[],BEERQ),m('Ken lùn','bia',[],BEERQ),m('Ken cao','bia',[],BEERQ),m('Sài Gòn xanh','bia',[],BEERQ)]}
 function parseQtys(v){return String(v||'').split(',').map(s=>s.trim()).filter(Boolean).map(s=>{const i=s.indexOf('=');if(i>0){const n=Number(s.slice(i+1));return n>0?{label:s.slice(0,i).trim(),n}:null}const n=Number(s);return n>0?{label:'+'+n,n}:null}).filter(Boolean)}
 function qtysText(m){return (m.qtys||[]).map(q=>q.label==='+' + q.n?String(q.n):q.label+'='+q.n).join(',')}
@@ -166,13 +167,16 @@ function load(){S=null;if(window.hatchWidget){try{const w=window.hatchWidget.get
  const bdi=S.menu.findIndex(x=>x.name==='Bánh đa');if(bdi>=0){const bd=S.menu.splice(bdi,1)[0];bd.cat='khac';bd.hidePrice=true;const ni=S.menu.findIndex(x=>x.name==='Nước ngọt');if(ni>=0)S.menu.splice(ni+1,0,bd);else S.menu.push(bd)}else addAfter('Nước ngọt',{id:uid(),name:'Bánh đa',cat:'khac',prices:[20],qtys:null,hidePrice:true});
  addAfter('Ly rượu',{id:uid(),name:'Rượu táo mèo',cat:'khac',prices:[30],qtys:null});
  ['Tiger nâu','Tiger bạc lùn','Tiger cao','Tiger êm','Ken lùn','Ken cao','Sài Gòn xanh'].forEach(n=>{if(!hasN(n))S.menu.push({id:uid(),name:n,cat:'bia',prices:[],qtys:BEERQ.map(q=>({label:q.label,n:q.n}))})});
+ addAfter('Bánh đa',{id:uid(),name:'Bún',cat:'khac',prices:[10],qtys:BRQ.map(q=>({label:q.label,n:q.n}))});
+ addAfter('Bún',{id:uid(),name:'Rau má',cat:'khac',prices:[15],qtys:BRQ.map(q=>({label:q.label,n:q.n}))});
+ S.menu=S.menu.filter(x=>x.name!=='Ca trà đá'&&x.name!=='Ly rượu');
 }
 let area='small',ordTable='new',ordCat='mon',toastTimer=null,ordPending=[];
 function toast(s){$('toast').textContent=s;$('toast').style.display='block';clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').style.display='none',2000)}
 function modal(id,show){$(id).classList.toggle('show',show)}
 const areaTables=()=>S.tables.filter(t=>t.area===area).sort((a,b)=>{const ga=hasPending(a)?0:1,gb=hasPending(b)?0:1;return ga!==gb?ga-gb:a.createdAt-b.createdAt});
 const tableTotal=t=>t.lines.reduce((s,l)=>s+(Number(l.price)||0)*(Number(l.qty)||0),0);
-const remainQty=t=>t.lines.reduce((s,l)=>{if(l.done)return s;const m=S.menu.find(x=>x.name===l.name);return s+((!m||m.cat==='mon')?(Number(l.qty)||0):0)},0);
+const remainQty=t=>t.lines.reduce((s,l)=>{if(l.done)return s;const m=S.menu.find(x=>x.name===l.name);return s+(((!m||m.cat==='mon')&&!/rượu/i.test(l.name))?(Number(l.qty)||0):0)},0);
 const hasPending=t=>t.lines.some(l=>!l.done);
 const fmtK=n=>n>0?n.toLocaleString('vi-VN')+'k':'';
 const lineLabel=l=>{const mi=S.menu.find(x=>x.name===l.name);return l.name+((Number(l.price)||0)>0&&!(mi&&mi.hidePrice)?' '+l.price:'')};
