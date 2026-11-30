@@ -170,9 +170,10 @@ function load(){S=null;if(window.hatchWidget){try{const w=window.hatchWidget.get
 let area='small',ordTable='new',ordCat='mon',toastTimer=null,ordPending=[];
 function toast(s){$('toast').textContent=s;$('toast').style.display='block';clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').style.display='none',2000)}
 function modal(id,show){$(id).classList.toggle('show',show)}
-const areaTables=()=>S.tables.filter(t=>t.area===area).sort((a,b)=>{const ga=remainQty(a)===0?1:0,gb=remainQty(b)===0?1:0;return ga!==gb?ga-gb:a.createdAt-b.createdAt});
+const areaTables=()=>S.tables.filter(t=>t.area===area).sort((a,b)=>{const ga=hasPending(a)?0:1,gb=hasPending(b)?0:1;return ga!==gb?ga-gb:a.createdAt-b.createdAt});
 const tableTotal=t=>t.lines.reduce((s,l)=>s+(Number(l.price)||0)*(Number(l.qty)||0),0);
-const remainQty=t=>t.lines.filter(l=>!l.done).reduce((s,l)=>s+(Number(l.qty)||0),0);
+const remainQty=t=>t.lines.reduce((s,l)=>{if(l.done)return s;const m=S.menu.find(x=>x.name===l.name);return s+((!m||m.cat==='mon')?(Number(l.qty)||0):0)},0);
+const hasPending=t=>t.lines.some(l=>!l.done);
 const fmtK=n=>n>0?n.toLocaleString('vi-VN')+'k':'';
 const lineLabel=l=>{const mi=S.menu.find(x=>x.name===l.name);return l.name+((Number(l.price)||0)>0&&!(mi&&mi.hidePrice)?' '+l.price:'')};
 function sortedLines(lines){const rank={};S.menu.forEach((m,i)=>{if(!(m.name in rank))rank[m.name]=i});return lines.map((l,i)=>[l,i]).sort((a,b)=>{const ra=rank[a[0].name]??1e6,rb=rank[b[0].name]??1e6;if(ra!==rb)return ra-rb;const pa=Number(a[0].price)||0,pb=Number(b[0].price)||0;if(pa!==pb)return pa-pb;return a[1]-b[1]}).map(x=>x[0])}
@@ -183,7 +184,7 @@ function render(){
  const list=all.filter(t=>!q||(t.name+' '+t.lines.map(l=>l.name).join(' ')).toLowerCase().includes(q));
  $('list').innerHTML=list.length?list.map(t=>{
   const rem=remainQty(t),tot=tableTotal(t);
-  return `<div class="card${t.lines.length&&rem===0?' alldone':''}"><div class="chead"><b>Bàn ${esc(t.name)}</b>${t.lines.length===0?'<span class="remain ok">chưa có món</span>':`<span class="remain${rem===0?' ok':''}">${rem===0?'đã lên hết':'còn '+rem}</span>`}${tot?`<span class="ctotal">${fmtK(tot)}</span>`:''}<button class="editbtn" data-edit="${t.id}" aria-label="Sửa bàn ${esc(t.name)}">✎</button></div>${sortedLines(t.lines).map(l=>`<div class="line${l.done?' done':''}"><input type="checkbox" data-chk="${t.id}|${l.id}" ${l.done?'checked':''} aria-label="Đánh dấu đã lên"><span class="lname">${esc(lineLabel(l))}</span><span class="lqty"><button data-qty="${t.id}|${l.id}|-1" aria-label="Giảm">−</button><b>${l.qty}</b><button data-qty="${t.id}|${l.id}|1" aria-label="Tăng">＋</button></span></div>`).join('')}${t.note?`<div class="cnote">📝 ${esc(t.note)}</div>`:''}</div>`
+  return `<div class="card${t.lines.length&&!hasPending(t)?' alldone':''}"><div class="chead"><b>Bàn ${esc(t.name)}</b>${t.lines.length===0?'<span class="remain ok">chưa có món</span>':!hasPending(t)?'<span class="remain ok">đã lên hết</span>':rem>0?`<span class="remain">còn ${rem}</span>`:'<span class="remain">còn đồ uống</span>'}${tot?`<span class="ctotal">${fmtK(tot)}</span>`:''}<button class="editbtn" data-edit="${t.id}" aria-label="Sửa bàn ${esc(t.name)}">✎</button></div>${sortedLines(t.lines).map(l=>`<div class="line${l.done?' done':''}"><input type="checkbox" data-chk="${t.id}|${l.id}" ${l.done?'checked':''} aria-label="Đánh dấu đã lên"><span class="lname">${esc(lineLabel(l))}</span><span class="lqty"><button data-qty="${t.id}|${l.id}|-1" aria-label="Giảm">−</button><b>${l.qty}</b><button data-qty="${t.id}|${l.id}|1" aria-label="Tăng">＋</button></span></div>`).join('')}${t.note?`<div class="cnote">📝 ${esc(t.note)}</div>`:''}</div>`
  }).join(''):'<div class="empty"><b>'+(all.length?'Không tìm thấy bàn':'Chưa có bàn nào ở '+AREAS[area])+'</b><p>Bấm “Order món” để bắt đầu.</p></div>';
 }
 $('list').addEventListener('click',e=>{
