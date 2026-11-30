@@ -68,6 +68,8 @@
 .ordfoot .tot{flex:1;font-weight:850;font-size:15px}
 .srow{display:flex;justify-content:space-between;align-items:center;background:#fff;border:1px solid var(--line);border-radius:10px;padding:9px 11px;margin-bottom:6px}
 .srow b{font-size:15px}
+.srow .stabs{flex:1;text-align:center;min-width:0;padding:0 6px}
+.srow .spill{display:inline-block;background:#f4f4f5;border:1px solid #e7e7ea;color:#222;font-size:11px;font-weight:600;border-radius:999px;padding:1px 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;vertical-align:middle}
 .mrow{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.85fr) minmax(0,.95fr) 32px;gap:5px;margin-bottom:6px}
 .mrow input{padding:9px;border:1px solid var(--line);border-radius:9px;background:#fff;width:100%;min-width:0;font-size:13px}
 .mrow .mdel{border:1px solid var(--line);background:#fff;border-radius:9px;color:var(--red);font-size:16px;padding:0}
@@ -259,13 +261,13 @@ $('edDelete').onclick=()=>{const t=S.tables.find(x=>x.id===$('edId').value);if(!
 // ---------- Summary ----------
 $('sumBtn').onclick=()=>{
  const map=new Map();
- areaTables().forEach(t=>t.lines.forEach(l=>{if(l.done)return;const k=l.name+'|'+(Number(l.price)||0);const cur=map.get(k)||{name:l.name,price:Number(l.price)||0,qty:0};cur.qty+=Number(l.qty)||0;map.set(k,cur)}));
+ areaTables().forEach(t=>t.lines.forEach(l=>{if(l.done)return;const k=l.name+'|'+(Number(l.price)||0);const cur=map.get(k)||{name:l.name,price:Number(l.price)||0,qty:0,tabs:[]};cur.qty+=Number(l.qty)||0;if(!cur.tabs.includes(t.name))cur.tabs.push(t.name);map.set(k,cur)}));
  const mrank={},mcat={},mhide={};S.menu.forEach((m,i)=>{if(!(m.name in mrank)){mrank[m.name]=i;mcat[m.name]=m.cat}if(m.hidePrice)mhide[m.name]=1});
  const PALETTE=['#2563eb','#dc2626','#059669','#d97706','#7c3aed','#db2777','#0891b2','#65a30d','#ea580c','#0f766e','#9333ea','#b45309'];
  const colorOf=n=>PALETTE[((mrank[n]??[...n].reduce((s,c)=>s+c.charCodeAt(0),0)))%PALETTE.length];
  const rows=[...map.values()].sort((a,b)=>{const cg=n=>mcat[n]==='bia'?2:mcat[n]==='khac'?1:0;const ca=cg(a.name),cb=cg(b.name);if(ca!==cb)return ca-cb;const ra=mrank[a.name]??1e6,rb=mrank[b.name]??1e6;if(ra!==rb)return ra-rb;if(a.price!==b.price)return a.price-b.price;return b.qty-a.qty});
  $('sumTitle').textContent='Tổng hợp món chưa lên · '+AREAS[area];
- $('sumList').innerHTML=rows.length?rows.map(r=>`<div class="srow"><span style="color:${colorOf(r.name)};font-weight:700">${esc(r.name)}${r.price&&!mhide[r.name]?' '+r.price:''}</span><b>×${r.qty}</b></div>`).join(''):'<div class="empty"><b>Không còn món nào chờ lên</b><p>Tất cả món của '+AREAS[area]+' đã lên hết.</p></div>';
+ $('sumList').innerHTML=rows.length?rows.map(r=>`<div class="srow"><span style="color:${colorOf(r.name)};font-weight:700">${esc(r.name)}${r.price&&!mhide[r.name]?' '+r.price:''}</span><span class="stabs"><span class="spill">${r.tabs.map(x=>esc(x)).join(' ')}</span></span><b>×${r.qty}</b></div>`).join(''):'<div class="empty"><b>Không còn món nào chờ lên</b><p>Tất cả món của '+AREAS[area]+' đã lên hết.</p></div>';
  modal('sumSheet',true)};
 // ---------- Menu manage ----------
 function parsePrices(v){return [...new Set(String(v||'').split(/[^0-9]+/).map(x=>Number(x)).filter(x=>x>0))].sort((a,b)=>a-b)}
