@@ -19,6 +19,11 @@
 .remain{background:#ffedd5;color:#92400e;border-radius:99px;padding:1px 7px;font-size:11px;font-weight:800}
 .remain.ok{background:var(--pale);color:var(--green)}
 .ctotal{margin-left:auto;font-weight:850;font-size:14px}
+.ctime{font-size:11px;color:var(--muted);font-weight:600;white-space:nowrap}
+.billbtn{margin-left:auto;font-weight:850;font-size:14px;background:none;border:none;cursor:pointer;color:var(--ink);padding:2px 0;font-family:inherit;white-space:nowrap}
+.billtotal{display:flex;justify-content:space-between;align-items:center;font-size:17px;font-weight:800;padding:10px 2px;border-top:2px solid var(--ink);margin-top:8px}
+.billchk{display:flex;gap:8px;align-items:center;background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px;font-weight:700;margin:8px 0}
+.billchk input{width:19px;height:19px;flex-shrink:0}
 .editbtn{width:26px;height:26px;border:1px solid var(--line);background:#fff;border-radius:8px;font-size:13px;color:var(--muted);display:inline-flex;align-items:center;justify-content:center;padding:0;flex-shrink:0}
 .line{display:flex;align-items:center;gap:7px;padding:4px 0;border-bottom:1px dashed #edf0ed}
 .line:last-child{border-bottom:0}
@@ -31,7 +36,7 @@
 .cnote{font-size:12px;color:var(--muted);background:#f5f7f4;border-radius:8px;padding:5px 7px;margin-top:6px;white-space:pre-wrap}
 .empty{padding:26px 14px;text-align:center;background:#fff;border:1px dashed #ccd5cd;border-radius:13px;color:var(--muted)}
 .bottom{position:fixed;bottom:0;left:0;right:0;padding:8px 10px calc(8px + env(safe-area-inset-bottom));background:#ffffffed;border-top:1px solid var(--line);z-index:3;backdrop-filter:blur(12px)}
-.bottominner{max-width:950px;margin:auto;display:grid;grid-template-columns:1.2fr 1fr;gap:8px}
+.bottominner{max-width:950px;margin:auto;display:grid;grid-template-columns:1.2fr 1fr auto;gap:8px}
 .btn{border:1px solid var(--line);border-radius:11px;background:#fff;color:var(--ink);padding:11px;font-weight:800}
 .btn.primary{background:var(--green);border-color:var(--green);color:#fff}
 .btn.danger{color:var(--red)}
@@ -92,7 +97,7 @@
 <input class="search" id="search" placeholder="Tìm bàn hoặc món…">
 <div id="list"></div>
 </main>
-<div class="bottom"><div class="bottominner"><button class="btn primary" id="orderBtn">＋ Order món</button><button class="btn" id="sumBtn">Σ Tổng hợp</button></div></div>
+<div class="bottom"><div class="bottominner"><button class="btn primary" id="orderBtn">＋ Order món</button><button class="btn" id="sumBtn">Σ Tổng hợp</button><button class="btn" id="histBtn" style="padding:0 13px" title="Lịch sử đóng bàn" aria-label="Lịch sử đóng bàn">🕘</button></div></div>
 
 <div class="overlay" id="orderSheet"><div class="sheet">
 <div class="sheethead"><h2 id="ordTitle">Order món</h2><button class="close" data-close="orderSheet">×</button></div>
@@ -122,6 +127,20 @@
 <div id="sumList"></div>
 </div></div>
 
+<div class="overlay" id="billSheet"><div class="sheet">
+<div class="sheethead"><h2 id="billTitle">Hóa đơn</h2><button class="close" data-close="billSheet">×</button></div>
+<div id="billLines"></div>
+<div class="billtotal"><span>Tổng cộng</span><b id="billTotal"></b></div>
+<label class="billchk"><input type="checkbox" id="billPrinted"> Đã in bill</label>
+<button class="btn primary" id="billClose" style="width:100%">Đóng bàn · lưu lịch sử</button>
+<p class="hint">Đóng bàn sẽ xóa bàn khỏi danh sách và lưu tiền bàn vào Lịch sử đóng bàn (nút 🕘 ở dưới).</p>
+</div></div>
+<div class="overlay" id="histSheet"><div class="sheet">
+<div class="sheethead"><h2>Lịch sử đóng bàn</h2><button class="close" data-close="histSheet">×</button></div>
+<div id="histList"></div>
+<div class="billtotal"><span>Tổng đã thu</span><b id="histTotal"></b></div>
+<button class="btn danger" id="histClear" style="width:100%">Xóa lịch sử</button>
+</div></div>
 <div class="overlay" id="menuSheet"><div class="sheet">
 <div class="sheethead"><h2>Quản lý thực đơn</h2><button class="close" data-close="menuSheet">×</button></div>
 <p class="hint">Mỗi hàng: Tên | Giá | Tag số. Giá tính theo nghìn (150 = 150.000đ), ghi các mức cách nhau dấu phẩy, ví dụ 120,150,200 — món nào có nhiều mức giá thì lấy mức đầu tiên khi bấm tag số. Ô tag số (cho phần Khác): ghi kiểu 1,5,10 hoặc nhãn=số như 12 lon=12, 1 thùng=24 — để trống thì dùng bộ +1 +2 +3 +5 +10. Sửa xong tự lưu.</p>
@@ -149,11 +168,11 @@ const BRQ=[{label:'+1',n:1},{label:'+2',n:2}];
 function seedMenu(){let n=0;const m=(name,cat,prices,qtys)=>({id:'m'+(++n),name,cat,prices,qtys:qtys||null});return[
  m('Luộc','mon',[120,150,200]),m('Lẩu','mon',[150,200]),m('Nướng','mon',[120,150,200]),m('Quay','mon',[150,200]),m('Chiên','mon',[120,150,200]),m('Mận','mon',[120,150,200]),m('Xào','mon',[120,150,200]),m('Dồi','mon',[]),m('Canh Măng','mon',[120]),m('Tô Măng','mon',[50]),m('Thêm Lẩu','mon',[100,120,150]),m('Rượu chuối','mon',[20],RCQ),
  m('Rượu táo mèo','khac',[30]),m('Nước ngọt','khac',[15]),{id:'m-bd',name:'Bánh đa',cat:'khac',prices:[20],qtys:null,hidePrice:true},m('Bún','khac',[10],BRQ),m('Rau má','khac',[15],BRQ),
- m('Bia Sài Gòn','bia',[],BEERQ),m('Bia Tiger','bia',[],BEERQ),m('Bia Heineken','bia',[],BEERQ),m('Bia 333','bia',[],BEERQ),m('Bia Larue','bia',[],BEERQ),m('Tiger nâu','bia',[],BEERQ),m('Tiger bạc lùn','bia',[],BEERQ),m('Tiger cao','bia',[],BEERQ),m('Tiger êm','bia',[],BEERQ),m('Ken lùn','bia',[],BEERQ),m('Ken cao','bia',[],BEERQ),m('Sài Gòn xanh','bia',[],BEERQ)]}
+ m('Bia hơi 1L','bia',[60],RCQ),m('Bia hơi 2L','bia',[120],RCQ),m('Bia Sài Gòn','bia',[],BEERQ),m('Bia Tiger','bia',[],BEERQ),m('Bia Heineken','bia',[],BEERQ),m('Bia 333','bia',[],BEERQ),m('Bia Larue','bia',[],BEERQ),m('Tiger nâu','bia',[],BEERQ),m('Tiger bạc lùn','bia',[],BEERQ),m('Tiger cao','bia',[],BEERQ),m('Tiger êm','bia',[],BEERQ),m('Ken lùn','bia',[],BEERQ),m('Ken cao','bia',[],BEERQ),m('Sài Gòn xanh','bia',[],BEERQ)]}
 function parseQtys(v){return String(v||'').split(',').map(s=>s.trim()).filter(Boolean).map(s=>{const i=s.indexOf('=');if(i>0){const n=Number(s.slice(i+1));return n>0?{label:s.slice(0,i).trim(),n}:null}const n=Number(s);return n>0?{label:'+'+n,n}:null}).filter(Boolean)}
 function qtysText(m){return (m.qtys||[]).map(q=>q.label==='+' + q.n?String(q.n):q.label+'='+q.n).join(',')}
 function seedTables(){return[]}
-function defaults(){return{menu:seedMenu(),tables:seedTables()}}
+function defaults(){return{menu:seedMenu(),tables:seedTables(),history:[]}}
 let S=null;
 function persist(){if(window.hatchWidget){try{window.hatchWidget.setState(S);return}catch(e){}}try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
 function load(){S=null;if(window.hatchWidget){try{const w=window.hatchWidget.getState(defaults());if(w&&Array.isArray(w.tables)&&Array.isArray(w.menu))S=w}catch(e){}}if(!S){try{const raw=JSON.parse(localStorage.getItem(KEY));if(raw&&Array.isArray(raw.tables)&&Array.isArray(raw.menu))S=raw}catch(e){}}if(!S)S=defaults();const rc=S.menu.find(x=>x.name==='Rượu chuối'&&x.cat==='mon');if(rc){if(!rc.prices.length)rc.prices=[20];if(!(rc.qtys&&rc.qtys.length))rc.qtys=RCQ.map(q=>({label:q.label,n:q.n}))}
@@ -173,6 +192,9 @@ function load(){S=null;if(window.hatchWidget){try{const w=window.hatchWidget.get
  addAfter('Bánh đa',{id:uid(),name:'Bún',cat:'khac',prices:[10],qtys:BRQ.map(q=>({label:q.label,n:q.n}))});
  addAfter('Bún',{id:uid(),name:'Rau má',cat:'khac',prices:[15],qtys:BRQ.map(q=>({label:q.label,n:q.n}))});
  S.menu=S.menu.filter(x=>x.name!=='Ca trà đá'&&x.name!=='Ly rượu');
+ addBefore('Bia Sài Gòn',{id:uid(),name:'Bia hơi 1L',cat:'bia',prices:[60],qtys:RCQ.map(q=>({label:q.label,n:q.n}))});
+ addBefore('Bia Sài Gòn',{id:uid(),name:'Bia hơi 2L',cat:'bia',prices:[120],qtys:RCQ.map(q=>({label:q.label,n:q.n}))});
+ if(!Array.isArray(S.history))S.history=[];
 }
 let area='small',ordTable='new',ordCat='mon',toastTimer=null,ordPending=[];
 function toast(s){$('toast').textContent=s;$('toast').style.display='block';clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').style.display='none',2000)}
@@ -191,11 +213,12 @@ function render(){
  const list=all.filter(t=>!q||(t.name+' '+t.lines.map(l=>l.name).join(' ')).toLowerCase().includes(q));
  $('list').innerHTML=list.length?list.map(t=>{
   const rem=remainQty(t),tot=tableTotal(t);
-  return `<div class="card${t.lines.length&&!hasPending(t)?' alldone':''}"><div class="chead"><b>Bàn ${esc(t.name)}</b>${t.lines.length===0?'<span class="remain ok">chưa có món</span>':!hasPending(t)?'<span class="remain ok">đã lên hết</span>':rem>0?`<span class="remain">còn ${rem}</span>`:'<span class="remain">còn đồ uống</span>'}${tot?`<span class="ctotal">${fmtK(tot)}</span>`:''}<button class="editbtn" data-edit="${t.id}" aria-label="Sửa bàn ${esc(t.name)}">✎</button></div>${sortedLines(t.lines).map(l=>`<div class="line${l.done?' done':''}"><input type="checkbox" data-chk="${t.id}|${l.id}" ${l.done?'checked':''} aria-label="Đánh dấu đã lên"><span class="lname">${esc(lineLabel(l))}</span><span class="lqty"><button data-qty="${t.id}|${l.id}|-1" aria-label="Giảm">−</button><b>${l.qty}</b><button data-qty="${t.id}|${l.id}|1" aria-label="Tăng">＋</button></span></div>`).join('')}${t.note?`<div class="cnote">📝 ${esc(t.note)}</div>`:''}</div>`
+  return `<div class="card${t.lines.length&&!hasPending(t)?' alldone':''}"><div class="chead"><b>Bàn ${esc(t.name)}</b>${t.lines.length===0?'<span class="remain ok">chưa có món</span>':!hasPending(t)?'<span class="remain ok">đã lên hết</span>':rem>0?`<span class="remain">còn ${rem}</span>`:'<span class="remain">còn đồ uống</span>'}<span class="ctime">${new Date(t.createdAt).toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit',hour12:false})}</span><button type="button" class="billbtn" data-bill="${t.id}">🧾${t.billed?' ✓':''}${tot?' '+fmtK(tot):''}</button><button class="editbtn" data-edit="${t.id}" aria-label="Sửa bàn ${esc(t.name)}">✎</button></div>${sortedLines(t.lines).map(l=>`<div class="line${l.done?' done':''}"><input type="checkbox" data-chk="${t.id}|${l.id}" ${l.done?'checked':''} aria-label="Đánh dấu đã lên"><span class="lname">${esc(lineLabel(l))}</span><span class="lqty"><button data-qty="${t.id}|${l.id}|-1" aria-label="Giảm">−</button><b>${l.qty}</b><button data-qty="${t.id}|${l.id}|1" aria-label="Tăng">＋</button></span></div>`).join('')}${t.note?`<div class="cnote">📝 ${esc(t.note)}</div>`:''}</div>`
  }).join(''):'<div class="empty"><b>'+(all.length?'Không tìm thấy bàn':'Chưa có bàn nào ở '+AREAS[area])+'</b><p>Bấm “Order món” để bắt đầu.</p></div>';
 }
 $('list').addEventListener('click',e=>{
  const oc=e.target.closest('[data-oslot]');if(oc){openOrder(null,oc.dataset.oslot);return}
+ const bb=e.target.closest('[data-bill]');if(bb){openBill(bb.dataset.bill);return}
  const eb=e.target.closest('[data-edit]');if(eb){openOrder(eb.dataset.edit);return}
  const qb=e.target.closest('[data-qty]');if(!qb)return;
  const [tid,lid,d]=qb.dataset.qty.split('|');const t=S.tables.find(x=>x.id===tid),l=t?.lines.find(x=>x.id===lid);if(!l)return;
@@ -277,7 +300,14 @@ $('sumBtn').onclick=()=>{
  $('sumTitle').textContent='Tổng hợp món chưa lên · '+AREAS[area];
  $('sumList').innerHTML=rows.length?rows.map(r=>`<div class="srow"><span style="color:${colorOf(r.name)};font-weight:700">${esc(r.name)}${r.price&&!mhide[r.name]?' '+r.price:''}</span><span class="stabs">${r.tabs.map(x=>`<button type="button" class="spill" data-sname="${esc(r.name)}" data-sprice="${r.price}" data-stab="${esc(x)}" data-sact="mark">${esc(x)}</button>`).join(' ')}${r.dtabs.length?(r.tabs.length?' ':'')+r.dtabs.map(x=>`<button type="button" class="spill done" data-sname="${esc(r.name)}" data-sprice="${r.price}" data-stab="${esc(x)}" data-sact="undo">${esc(x)}</button>`).join(' '):''}</span><b>×${r.qty}</b></div>`).join(''):'<div class="empty"><b>Không còn món nào chờ lên</b><p>Tất cả món của '+AREAS[area]+' đã lên hết.</p></div>';
  modal('sumSheet',true)};
-$('sumList').addEventListener('click',e=>{const b=e.target.closest('[data-stab]');if(!b)return;const t=S.tables.find(x=>x.area===area&&x.name===b.dataset.stab);if(!t)return;const undo=b.dataset.sact==='undo';if(undo&&!confirm('Thu hồi “'+b.dataset.sname+'” của bàn '+b.dataset.stab+' — đánh dấu CHƯA lên lại?'))return;let changed=false;t.lines.forEach(l=>{if(l.name===b.dataset.sname&&(Number(l.price)||0)===Number(b.dataset.sprice)&&l.done===undo){l.done=!undo;changed=true}});if(changed){persist();render();$('sumBtn').click()}});
+$('sumList').addEventListener('click',e=>{const b=e.target.closest('[data-stab]');if(!b)return;const t=S.tables.find(x=>x.area===area&&x.name===b.dataset.stab);if(!t)return;const undo=b.dataset.sact==='undo';if(undo&&!confirm('Thu hồi “'+b.dataset.sname+'” của bàn '+b.dataset.stab+' — đánh dấu CHƯA lên lại?'))return;let changed=false;t.lines.forEach(l=>{if(l.name===b.dataset.sname&&(Number(l.price)||0)===Number(b.dataset.sprice)&&l.done===undo){l.done=!undo;changed=true}});if(changed){persist();render();const sh=document.querySelector('#sumSheet .sheet');const st=sh?sh.scrollTop:0;$('sumBtn').click();if(sh)sh.scrollTop=st}});
+// ---------- Bill & history ----------
+let billId=null;
+function openBill(id){const t=S.tables.find(x=>x.id===id);if(!t)return;billId=id;$('billTitle').textContent='Hóa đơn · Bàn '+t.name+' · '+AREAS[t.area];$('billLines').innerHTML=t.lines.length?t.lines.map(l=>{const amt=(Number(l.price)||0)*(Number(l.qty)||0);return `<div class="srow"><span>${esc(lineLabel(l))} ×${l.qty}</span><b>${amt?fmtK(amt):''}</b></div>`}).join(''):'<div class="hint">Bàn chưa có món nào.</div>';$('billTotal').textContent=fmtK(tableTotal(t))||'0k';$('billPrinted').checked=!!t.billed;modal('billSheet',true)}
+$('billPrinted').addEventListener('change',()=>{const t=S.tables.find(x=>x.id===billId);if(t){t.billed=$('billPrinted').checked;persist();render()}});
+$('billClose').onclick=()=>{const t=S.tables.find(x=>x.id===billId);if(!t)return;if(!confirm('Đóng bàn '+t.name+' ('+AREAS[t.area]+') và lưu lịch sử?'))return;if(!Array.isArray(S.history))S.history=[];S.history.push({id:uid(),name:t.name,area:t.area,total:tableTotal(t),at:Date.now()});S.tables=S.tables.filter(x=>x.id!==t.id);persist();render();modal('billSheet',false);toast('Đã đóng bàn '+t.name)};
+$('histBtn').onclick=()=>{const h=(S.history||[]).slice().reverse();$('histList').innerHTML=h.length?h.map(x=>`<div class="srow"><span><b>Bàn ${esc(x.name)}</b> · ${AREAS[x.area]||''} · ${new Date(x.at).toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit',hour12:false})} ${new Date(x.at).toLocaleDateString('vi-VN',{day:'numeric',month:'numeric'})}</span><b>${fmtK(x.total)||'0k'}</b></div>`).join(''):'<div class="empty"><b>Chưa có bàn nào đóng</b><p>Đóng bàn bằng nút 🧾 trên thẻ bàn.</p></div>';$('histTotal').textContent=fmtK(h.reduce((s,x)=>s+(Number(x.total)||0),0))||'0k';modal('histSheet',true)};
+$('histClear').onclick=()=>{if(!(S.history||[]).length)return;if(!confirm('Xóa toàn bộ lịch sử đóng bàn?'))return;S.history=[];persist();$('histBtn').click()};
 // ---------- Menu manage ----------
 function parsePrices(v){return [...new Set(String(v||'').split(/[^0-9]+/).map(x=>Number(x)).filter(x=>x>0))].sort((a,b)=>a-b)}
 function renderMenu(){
