@@ -109,6 +109,7 @@
 <div class="chips" id="ntQuick"></div>
 </div>
 <div class="cattabs"><button class="cattab active" data-cat="mon">Món ăn</button><button class="cattab" data-cat="khac">Khác · nước</button><button class="cattab" data-cat="bia">Bia</button></div>
+<div class="addrow" style="margin-bottom:8px"><input id="cusName" placeholder="Món tự nhập: tên món" autocomplete="off" enterkeyhint="done"><input id="cusPrice" placeholder="Giá (nghìn)" inputmode="numeric" style="max-width:110px"><button type="button" class="btn primary" id="cusAdd">＋ Thêm</button></div>
 <div class="gridwrap"><div class="dgrid" id="ordGrid"></div></div>
 <div id="ordCurWrap"><div class="smalllabel" id="ordCurLabel">Bàn đang có</div><div id="ordLines"></div><button type="button" class="chip" id="ordEditInfo" style="display:none;margin-top:2px">✎ Sửa tên · ghi chú</button></div>
 <div class="ordfoot"><div class="tot" id="ordTotal"></div><button class="btn primary" style="flex:1" data-close="orderSheet">Xong</button></div>
@@ -292,6 +293,16 @@ $('ordGrid').addEventListener('click',e=>{
  if(curTableObj()){persist();render()}updateOrdLines();updateBadges();
 });
 $('orderBtn').onclick=()=>openOrder();
+$('cusAdd').onclick=()=>{
+ const name=$('cusName').value.trim();if(!name){toast('Nhập tên món trước nhé');return}
+ const price=Number(String($('cusPrice').value).replace(/[^0-9]/g,''))||0;
+ const lines=targetLines();
+ const l=lines.find(x=>!x.done&&x.name===name&&(Number(x.price)||0)===price);
+ if(l)l.qty+=1;else lines.push({id:uid(),name,price,qty:1,done:false});
+ if(curTableObj()){persist();render()}
+ $('cusName').value='';$('cusPrice').value='';$('cusName').focus();
+ updateOrdLines();updateBadges();toast('Đã thêm '+name);
+};
 $('ordEditInfo').onclick=()=>{const t=curTableObj();if(t)openEdit(t.id)};
 // ---------- Edit table ----------
 function openEdit(id){const t=S.tables.find(x=>x.id===id);if(!t)return;$('edId').value=id;$('edName').value=t.name;$('edNote').value=t.note||'';modal('editSheet',true)}
