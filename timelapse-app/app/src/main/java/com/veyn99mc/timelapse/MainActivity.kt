@@ -1,6 +1,7 @@
 package com.veyn99mc.timelapse
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.content.ContentValues
 import android.content.Context
 import android.app.AlertDialog
@@ -19,6 +20,8 @@ import android.os.PowerManager
 import android.provider.MediaStore
 import android.util.Size
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.View
 import android.view.WindowManager
 import android.widget.ImageView
@@ -49,6 +52,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.max
 
 class MainActivity : ComponentActivity() {
@@ -73,6 +78,13 @@ class MainActivity : ComponentActivity() {
     private var imageCapture: ImageCapture? = null
     private var minZoom = 1f
     private var maxZoom = 1f
+    private var currentZoom = 1f
+    private var zoomAnimator: ValueAnimator? = null
+    private var pinchDetector: ScaleGestureDetector? = null
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var touchDownMs = 0L
+    private var pinchHappened = false
 
     private data class LensStop(val ratio: Float, val label: String)
     private var lensStops: List<LensStop> = listOf(LensStop(1f, "1x"))
@@ -171,9 +183,56 @@ class MainActivity : ComponentActivity() {
         btnPermission.setOnClickListener {
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
+        pinchDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    if (recording || encoding) return false
+                    pinchHappened = true
+                    cancelZoomAnimation()
+                    return true
+                }
+
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    if (recording || encoding) return false
+                    val newRatio = (currentZoom * detector.scaleFactor)
+                        .coerceIn(minZoom, maxZoom)
+                    currentZoom = newRatio
+                    try {
+                        camera?.cameraControl?.setZoomRatio(newRatio)
+                    } catch (_: Exception) {
+                    }
+                    return true
+                }
+
+                override fun onScaleEnd(detector: ScaleGestureDetector) {
+                    // Sang nut ong kinh gan nhat voi muc zoom hien tai
+                    if (lensStops.isNotEmpty()) {
+                        selectedLens = lensStops.indices.minByOrNull {
+                            abs(ln(currentZoom / lensStops[it].ratio))
+                        } ?: selectedLens
+                        buildLensRow()
+                    }
+                }
+            }
+        )
         previewView.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_UP) {
-                focusAt(event.x, event.y)
+            pinchDetector?.onTouchEvent(event)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    touchDownX = event.x
+                    touchDownY = event.y
+                    touchDownMs = System.currentTimeMillis()
+                    pinchHappened = false
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> pinchHappened = true
+                MotionEvent.ACTION_UP -> {
+                    val moved = abs(event.x - touchDownX) + abs(event.y - touchDownY)
+                    val heldMs = System.currentTimeMillis() - touchDownMs
+                    if (!pinchHappened && moved < dp(24) && heldMs < 350) {
+                        focusAt(event.x, event.y)
+                    }
+                }
             }
             true
         }
@@ -247,6 +306,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        cancelZoomAnimation()
         handler.removeCallbacksAndMessages(null)
         releaseWakeLock()
         super.onDestroy()
@@ -317,13 +377,14 @@ class MainActivity : ComponentActivity() {
             if (state != null) {
                 minZoom = state.minZoomRatio
                 maxZoom = state.maxZoomRatio
+                currentZoom = state.zoomRatio
                 if (!lensDetected) {
                     lensDetected = true
                     lensStops = detectLensStops()
                     selectedLens = lensStops.indexOfFirst { abs(it.ratio - 1f) < 0.15f }
                         .takeIf { it >= 0 } ?: 0
                     buildLensRow()
-                    applyLens(selectedLens)
+                    applyLens(selectedLens, animate = false)
                 }
             }
           } catch (e: Exception) {
@@ -397,15 +458,59 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun applyLens(index: Int) {
+    private fun applyLens(index: Int, animate: Boolean = true) {
         if (index !in lensStops.indices) return
         selectedLens = index
-        val ratio = lensStops[index].ratio.coerceIn(minZoom, maxZoom)
-        try {
-            camera?.cameraControl?.setZoomRatio(ratio)
-        } catch (_: Exception) {
-        }
         buildLensRow()
+        val target = lensStops[index].ratio.coerceIn(minZoom, maxZoom)
+        if (animate && !recording && !encoding) {
+            animateZoomTo(target)
+        } else {
+            cancelZoomAnimation()
+            currentZoom = target
+            try {
+                camera?.cameraControl?.setZoomRatio(target)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Zoom tu tu theo thang log (cam giac deu nhu keo zoom tay) trong ~500ms.
+     * HAL van tu chuyen ong kinh vat ly khi qua nguong, nhung ty le thay doi
+     * dan dan nen khong con nhay bup nhu truoc.
+     */
+    private fun animateZoomTo(target: Float) {
+        cancelZoomAnimation()
+        val start = currentZoom.coerceIn(minZoom, maxZoom)
+        if (abs(ln(target / start)) < 0.01f) {
+            currentZoom = target
+            try {
+                camera?.cameraControl?.setZoomRatio(target)
+            } catch (_: Exception) {
+            }
+            return
+        }
+        val animator = ValueAnimator.ofFloat(ln(start), ln(target)).apply {
+            duration = 500
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener { anim ->
+                val ratio = exp(anim.animatedValue as Float)
+                    .coerceIn(minZoom, maxZoom)
+                currentZoom = ratio
+                try {
+                    camera?.cameraControl?.setZoomRatio(ratio)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        zoomAnimator = animator
+        animator.start()
+    }
+
+    private fun cancelZoomAnimation() {
+        zoomAnimator?.cancel()
+        zoomAnimator = null
     }
 
     private fun focusAt(x: Float, y: Float) {
@@ -461,6 +566,7 @@ class MainActivity : ComponentActivity() {
         intervalMs = START_INTERVAL_MS
         recordStartMs = System.currentTimeMillis()
         recording = true
+        cancelZoomAnimation()
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         acquireWakeLock()
@@ -702,7 +808,7 @@ class MainActivity : ComponentActivity() {
                 buildResolutionRow()
                 startCamera()
                 // giu nguyen ong kinh dang chon sau khi bind lai
-                handler.postDelayed({ applyLens(selectedLens) }, 600)
+                handler.postDelayed({ applyLens(selectedLens, animate = false) }, 600)
             }
             resRow.addView(pill)
         }
