@@ -31,6 +31,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -86,10 +88,18 @@ class MainActivity : ComponentActivity() {
     private var touchDownMs = 0L
     private var pinchHappened = false
 
-    private data class LensStop(val ratio: Float, val label: String)
+    // cameraId: ID camera vat ly cua ong kinh (null = khong mo thang duoc,
+    // phai dung camera logical + zoom so du phong)
+    private data class LensStop(val ratio: Float, val label: String, val cameraId: String? = null)
     private var lensStops: List<LensStop> = listOf(LensStop(1f, "1x"))
     private var selectedLens = 0
     private var lensDetected = false
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var availableCameraIds: Set<String> = emptySet()
+    // ID camera dang bind; null nghia la dang dung camera logical (du phong)
+    private var boundCameraId: String? = null
+    // Ty le zoom tuong doi cua ong dang bind so voi cam chinh (1f neu logical)
+    private var boundLensRatio = 1f
 
     private var use4k = false
     private var aeAfLocked = false
@@ -208,8 +218,9 @@ class MainActivity : ComponentActivity() {
                 override fun onScaleEnd(detector: ScaleGestureDetector) {
                     // Sang nut ong kinh gan nhat voi muc zoom hien tai
                     if (lensStops.isNotEmpty()) {
+                        val effective = boundLensRatio * currentZoom
                         selectedLens = lensStops.indices.minByOrNull {
-                            abs(ln(currentZoom / lensStops[it].ratio))
+                            abs(ln(effective / lensStops[it].ratio))
                         } ?: selectedLens
                         buildLensRow()
                     }
@@ -320,7 +331,18 @@ class MainActivity : ComponentActivity() {
             future.addListener({
                 try {
                     val provider = future.get()
-                    bindCamera(provider)
+                    cameraProvider = provider
+                    if (!lensDetected) {
+                        lensDetected = true
+                        availableCameraIds = queryAvailableCameraIds(provider)
+                        lensStops = detectLensStops()
+                        selectedLens = lensStops.indexOfFirst { abs(it.ratio - 1f) < 0.15f }
+                            .takeIf { it >= 0 } ?: 0
+                        buildLensRow()
+                    }
+                    val stop = lensStops.getOrNull(selectedLens)
+                    val targetId = stop?.cameraId?.takeIf { it in availableCameraIds }
+                    bindCamera(provider, targetId, if (targetId == null) stop?.ratio ?: 1f else 1f)
                 } catch (e: Exception) {
                     showCameraError("khởi tạo CameraX", e)
                 }
@@ -330,15 +352,33 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun bindCamera(provider: ProcessCameraProvider) {
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun queryAvailableCameraIds(provider: ProcessCameraProvider): Set<String> {
+        return try {
+            provider.availableCameraInfos.map { Camera2CameraInfo.from(it).cameraId }.toSet()
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun bindCamera(
+        provider: ProcessCameraProvider,
+        targetCameraId: String?,
+        initialZoom: Float
+    ) {
         try {
-            bindCameraInternal(provider)
+            bindCameraInternal(provider, targetCameraId, initialZoom)
         } catch (e: Exception) {
             showCameraError("gắn camera", e)
         }
     }
 
-    private fun bindCameraInternal(provider: ProcessCameraProvider) {
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun bindCameraInternal(
+        provider: ProcessCameraProvider,
+        targetCameraId: String?,
+        initialZoom: Float
+    ) {
         val preview = Preview.Builder().build().also {
             it.setSurfaceProvider(previewView.surfaceProvider)
         }
@@ -362,30 +402,62 @@ class MainActivity : ComponentActivity() {
         previewView.display?.let { capture.targetRotation = it.rotation }
         imageCapture = capture
 
+        val selector = if (targetCameraId != null) {
+            CameraSelector.Builder()
+                .requireLensFacing(CameraSelector.LENS_FACING_BACK)
+                .addCameraFilter { cameras ->
+                    cameras.filter { Camera2CameraInfo.from(it).cameraId == targetCameraId }
+                }
+                .build()
+        } else {
+            CameraSelector.DEFAULT_BACK_CAMERA
+        }
+
         try {
             provider.unbindAll()
-            camera = provider.bindToLifecycle(
-                this, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture
-            )
+            camera = provider.bindToLifecycle(this, selector, preview, capture)
         } catch (e: Exception) {
-            Toast.makeText(this, "Không mở được camera: ${e.message}", Toast.LENGTH_LONG).show()
+            if (targetCameraId != null) {
+                // Mo thang ong vat ly that bai: roi ve camera logical + zoom so
+                Toast.makeText(
+                    this,
+                    "Không mở thẳng được ống kính này, đang dùng zoom số",
+                    Toast.LENGTH_LONG
+                ).show()
+                val stop = lensStops.getOrNull(selectedLens)
+                bindCameraInternal(provider, null, stop?.ratio ?: 1f)
+            } else {
+                showCameraError("gắn camera", e)
+            }
             return
         }
 
-        camera?.cameraInfo?.zoomState?.observe(this) { state ->
+        boundCameraId = targetCameraId
+        boundLensRatio = if (targetCameraId != null) {
+            lensStops.firstOrNull { it.cameraId == targetCameraId }?.ratio ?: 1f
+        } else {
+            1f
+        }
+        // Bind lai thi khoá AE/AF cũ không còn hiệu lực
+        if (aeAfLocked) {
+            aeAfLocked = false
+            styleSideButton(btnLock, false)
+        }
+        currentZoom = initialZoom
+        if (abs(initialZoom - 1f) > 0.001f) {
+            try {
+                camera?.cameraControl?.setZoomRatio(initialZoom)
+            } catch (_: Exception) {
+            }
+        }
+
+        val boundCamera = camera
+        boundCamera?.cameraInfo?.zoomState?.observe(this) { state ->
           try {
-            if (state != null) {
+            if (state != null && camera === boundCamera) {
                 minZoom = state.minZoomRatio
                 maxZoom = state.maxZoomRatio
                 currentZoom = state.zoomRatio
-                if (!lensDetected) {
-                    lensDetected = true
-                    lensStops = detectLensStops()
-                    selectedLens = lensStops.indexOfFirst { abs(it.ratio - 1f) < 0.15f }
-                        .takeIf { it >= 0 } ?: 0
-                    buildLensRow()
-                    applyLens(selectedLens, animate = false)
-                }
             }
           } catch (e: Exception) {
               showCameraError("đọc ống kính", e)
@@ -394,51 +466,79 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Doc tieu cu cac ong kinh vat ly cua camera sau (logical multi-camera)
-     * de tinh cac moc zoom: goc sieu rong / chinh / tele.
-     * Ap dung bang setZoomRatio tren camera logical, HAL tu chuyen ong kinh that.
+     * Doc tieu cu cac ong kinh vat ly cua camera sau va gan moi moc zoom voi
+     * ID camera vat ly tuong ung, de bind thang vao ong do. Tren vivo, HAL
+     * khong tu chuyen ong vat ly khi app ngoai setZoomRatio tren camera
+     * logical (chi crop so tu cam chinh), nen phai mo thang ID vat ly.
+     * Neu ID vat ly khong nam trong danh sach CameraX bind duoc thi cameraId
+     * de null va applyLens se dung du phong logical + zoom so.
      */
     private fun detectLensStops(): List<LensStop> {
-        val equivs = mutableListOf<Float>()
+        data class CamInfo(val id: String, val equiv: Float, val isLogical: Boolean)
+        val backCams = mutableListOf<CamInfo>()
+        var primaryPhysicalIds: Set<String> = emptySet()
         try {
             val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            var bestLogicalPhysicalCount = -1
             for (id in manager.cameraIdList) {
                 val chars = manager.getCameraCharacteristics(id)
                 if (chars.get(CameraCharacteristics.LENS_FACING)
                     != CameraCharacteristics.LENS_FACING_BACK
                 ) continue
                 val physicalIds = chars.physicalCameraIds
-                val idsToCheck = if (physicalIds.isNotEmpty()) physicalIds else setOf(id)
-                for (pid in idsToCheck) {
+                if (physicalIds.size > bestLogicalPhysicalCount) {
+                    bestLogicalPhysicalCount = physicalIds.size
+                    primaryPhysicalIds = physicalIds
+                }
+                val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.firstOrNull() ?: continue
+                val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                    ?: continue
+                if (sensor.width <= 0f) continue
+                backCams.add(CamInfo(id, focal * 36f / sensor.width, physicalIds.isNotEmpty()))
+            }
+            // ID vat ly co the khong nam trong cameraIdList; doc them neu thieu
+            for (pid in primaryPhysicalIds) {
+                if (backCams.any { it.id == pid }) continue
+                try {
                     val pChars = manager.getCameraCharacteristics(pid)
                     val focal = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
                         ?.firstOrNull() ?: continue
                     val sensor = pChars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
                         ?: continue
                     if (sensor.width <= 0f) continue
-                    equivs.add(focal * 36f / sensor.width)
+                    backCams.add(CamInfo(pid, focal * 36f / sensor.width, false))
+                } catch (_: Exception) {
                 }
-                if (equivs.isNotEmpty()) break
             }
         } catch (_: Exception) {
             // roi xuong phuong an du phong ben duoi
         }
 
-        if (equivs.size >= 2) {
-            val mainEquiv = equivs.minByOrNull { abs(it - 24f) } ?: 24f
-            val ratios = equivs.map { it / mainEquiv }
-                .filter { it in 0.4f..6f }
-                .sorted()
-            val deduped = mutableListOf<Float>()
-            for (r in ratios) {
-                if (deduped.none { abs(it - r) < 0.15f }) deduped.add(r)
+        // Ung vien ong kinh: cac ID vat ly cua logical chinh + camera sau
+        // dung rieng (khong phai logical) neu co
+        val candidates = backCams.filter { it.id in primaryPhysicalIds || !it.isLogical }
+        if (candidates.size >= 2) {
+            val mainEquiv = candidates.minByOrNull { abs(it.equiv - 24f) }?.equiv ?: 24f
+            val sorted = candidates
+                .map { it to it.equiv / mainEquiv }
+                .filter { it.second in 0.4f..6f }
+                .sortedBy { it.second }
+            val stops = mutableListOf<LensStop>()
+            for ((info, ratio) in sorted) {
+                val existing = stops.indexOfFirst { abs(it.ratio - ratio) < 0.15f }
+                val bindableId = info.id.takeIf { it in availableCameraIds }
+                if (existing < 0) {
+                    stops.add(LensStop(ratio, lensLabel(ratio), bindableId))
+                } else if (stops[existing].cameraId == null && bindableId != null) {
+                    // Cung moc zoom: uu tien ID bind thang duoc
+                    stops[existing] = stops[existing].copy(cameraId = bindableId)
+                }
             }
-            if (deduped.size >= 2) {
-                return deduped.map { LensStop(it, lensLabel(it)) }
-            }
+            if (stops.size >= 2) return stops
         }
 
-        // Du phong: suy tu khoang zoom ma CameraX bao.
+        // Du phong: suy tu khoang zoom ma CameraX bao, khong co ID vat ly.
         val stops = mutableListOf<LensStop>()
         if (minZoom < 0.85f) stops.add(LensStop(minZoom, lensLabel(minZoom)))
         stops.add(LensStop(1f, "1x"))
@@ -462,14 +562,61 @@ class MainActivity : ComponentActivity() {
         if (index !in lensStops.indices) return
         selectedLens = index
         buildLensRow()
-        val target = lensStops[index].ratio.coerceIn(minZoom, maxZoom)
-        if (animate && !recording && !encoding) {
-            animateZoomTo(target)
+        val stop = lensStops[index]
+        val provider = cameraProvider
+        val targetId = stop.cameraId?.takeIf { it in availableCameraIds }
+
+        if (provider != null && targetId != null && targetId != boundCameraId) {
+            // Chuyen ong vat ly that: phong to dan tren ong hien tai toi gan
+            // khung hinh dich (neu zoom so voi duoc) roi moi bind thang sang
+            // ong dich o zoom 1.0, do nhay hinh hon bind ngay lap tuc.
+            val relative = stop.ratio / boundLensRatio
+            if (animate && !recording && !encoding &&
+                relative > currentZoom * 1.05f && relative <= maxZoom
+            ) {
+                animateZoomTo(relative) {
+                    if (!recording && !encoding) bindCamera(provider, targetId, 1f)
+                }
+            } else {
+                cancelZoomAnimation()
+                bindCamera(provider, targetId, 1f)
+            }
+            return
+        }
+
+        if (targetId != null && targetId == boundCameraId) {
+            // Dang o dung ong nay: dua zoom ve 1.0 (khung goc cua ong)
+            if (animate && !recording && !encoding) {
+                animateZoomTo(1f)
+            } else {
+                cancelZoomAnimation()
+                currentZoom = 1f
+                try {
+                    camera?.cameraControl?.setZoomRatio(1f)
+                } catch (_: Exception) {
+                }
+            }
+            return
+        }
+
+        // Du phong: camera logical + zoom so (may khong cho mo thang ong)
+        if (abs(stop.ratio - 1f) > 0.15f) {
+            Toast.makeText(
+                this,
+                "Máy không cho app ngoài mở thẳng ống này, đang dùng zoom số",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        if (provider != null && boundCameraId != null) {
+            cancelZoomAnimation()
+            bindCamera(provider, null, stop.ratio)
+        } else if (animate && !recording && !encoding) {
+            animateZoomTo(stop.ratio.coerceIn(minZoom, maxZoom))
         } else {
             cancelZoomAnimation()
-            currentZoom = target
+            currentZoom = stop.ratio
             try {
-                camera?.cameraControl?.setZoomRatio(target)
+                camera?.cameraControl?.setZoomRatio(stop.ratio)
             } catch (_: Exception) {
             }
         }
@@ -480,7 +627,7 @@ class MainActivity : ComponentActivity() {
      * HAL van tu chuyen ong kinh vat ly khi qua nguong, nhung ty le thay doi
      * dan dan nen khong con nhay bup nhu truoc.
      */
-    private fun animateZoomTo(target: Float) {
+    private fun animateZoomTo(target: Float, onEnd: (() -> Unit)? = null) {
         cancelZoomAnimation()
         val start = currentZoom.coerceIn(minZoom, maxZoom)
         if (abs(ln(target / start)) < 0.01f) {
@@ -489,11 +636,18 @@ class MainActivity : ComponentActivity() {
                 camera?.cameraControl?.setZoomRatio(target)
             } catch (_: Exception) {
             }
+            onEnd?.invoke()
             return
         }
+        val animatorRef = arrayOfNulls<ValueAnimator>(1)
         val animator = ValueAnimator.ofFloat(ln(start), ln(target)).apply {
             duration = 500
             interpolator = AccelerateDecelerateInterpolator()
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (zoomAnimator === animatorRef[0]) onEnd?.invoke()
+                }
+            })
             addUpdateListener { anim ->
                 val ratio = exp(anim.animatedValue as Float)
                     .coerceIn(minZoom, maxZoom)
@@ -504,13 +658,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        animatorRef[0] = animator
         zoomAnimator = animator
         animator.start()
     }
 
     private fun cancelZoomAnimation() {
-        zoomAnimator?.cancel()
+        // Dat null truoc khi cancel de onAnimationEnd khong chay onEnd
+        val animator = zoomAnimator
         zoomAnimator = null
+        animator?.cancel()
     }
 
     private fun focusAt(x: Float, y: Float) {
@@ -806,9 +963,8 @@ class MainActivity : ComponentActivity() {
                 if (recording || encoding || use4k == is4k) return@setOnClickListener
                 use4k = is4k
                 buildResolutionRow()
+                // startCamera bind lai dung ong kinh dang chon
                 startCamera()
-                // giu nguyen ong kinh dang chon sau khi bind lai
-                handler.postDelayed({ applyLens(selectedLens, animate = false) }, 600)
             }
             resRow.addView(pill)
         }
