@@ -3,6 +3,7 @@ package com.veyn99mc.timelapse
 import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
@@ -41,6 +42,8 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -113,7 +116,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashHandler()
         setContentView(R.layout.activity_main)
+        showPreviousCrashIfAny()
 
         previewView = findViewById(R.id.preview)
         gridView = findViewById(R.id.grid)
@@ -183,6 +188,64 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // ---------- Chuan doan crash ----------
+
+    private fun crashFile(): File =
+        File(getExternalFilesDir(null) ?: filesDir, "crash.txt")
+
+    private fun installCrashHandler() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val sw = StringWriter()
+                throwable.printStackTrace(PrintWriter(sw))
+                crashFile().writeText(
+                    "Timelapse crash " + Date() + "\n" + sw.toString()
+                )
+            } catch (_: Exception) {
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun showPreviousCrashIfAny() {
+        try {
+            val file = crashFile()
+            if (!file.exists()) return
+            val text = file.readText().take(6000)
+            file.delete()
+            val view = TextView(this).apply {
+                this.text = text
+                textSize = 11f
+                setPadding(dp(20), dp(16), dp(20), dp(8))
+                setTextIsSelectable(true)
+            }
+            val scroll = android.widget.ScrollView(this).apply { addView(view) }
+            AlertDialog.Builder(this)
+                .setTitle("Lần mở trước app bị văng")
+                .setMessage("Chụp màn hình này gửi lại để sửa lỗi nhé:")
+                .setView(scroll)
+                .setPositiveButton("Đã hiểu", null)
+                .show()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun showCameraError(stage: String, e: Throwable) {
+        val cause = generateSequence(e) { it.cause }.last()
+        val message = "Không mở được camera ($stage): " +
+            cause.javaClass.simpleName + " - " + (cause.message ?: "không rõ")
+        try {
+            AlertDialog.Builder(this)
+                .setTitle("Lỗi camera")
+                .setMessage(message + "\n\nChụp màn hình này gửi lại để sửa lỗi nhé.")
+                .setPositiveButton("Đã hiểu", null)
+                .show()
+        } catch (_: Exception) {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
+    }
+
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         releaseWakeLock()
@@ -192,14 +255,30 @@ class MainActivity : ComponentActivity() {
     // ---------- Camera ----------
 
     private fun startCamera() {
-        val future = ProcessCameraProvider.getInstance(this)
-        future.addListener({
-            val provider = future.get()
-            bindCamera(provider)
-        }, ContextCompat.getMainExecutor(this))
+        try {
+            val future = ProcessCameraProvider.getInstance(this)
+            future.addListener({
+                try {
+                    val provider = future.get()
+                    bindCamera(provider)
+                } catch (e: Exception) {
+                    showCameraError("khởi tạo CameraX", e)
+                }
+            }, ContextCompat.getMainExecutor(this))
+        } catch (e: Exception) {
+            showCameraError("khởi tạo CameraX", e)
+        }
     }
 
     private fun bindCamera(provider: ProcessCameraProvider) {
+        try {
+            bindCameraInternal(provider)
+        } catch (e: Exception) {
+            showCameraError("gắn camera", e)
+        }
+    }
+
+    private fun bindCameraInternal(provider: ProcessCameraProvider) {
         val preview = Preview.Builder().build().also {
             it.setSurfaceProvider(previewView.surfaceProvider)
         }
@@ -234,6 +313,7 @@ class MainActivity : ComponentActivity() {
         }
 
         camera?.cameraInfo?.zoomState?.observe(this) { state ->
+          try {
             if (state != null) {
                 minZoom = state.minZoomRatio
                 maxZoom = state.maxZoomRatio
@@ -246,6 +326,9 @@ class MainActivity : ComponentActivity() {
                     applyLens(selectedLens)
                 }
             }
+          } catch (e: Exception) {
+              showCameraError("đọc ống kính", e)
+          }
         }
     }
 
@@ -318,7 +401,10 @@ class MainActivity : ComponentActivity() {
         if (index !in lensStops.indices) return
         selectedLens = index
         val ratio = lensStops[index].ratio.coerceIn(minZoom, maxZoom)
-        camera?.cameraControl?.setZoomRatio(ratio)
+        try {
+            camera?.cameraControl?.setZoomRatio(ratio)
+        } catch (_: Exception) {
+        }
         buildLensRow()
     }
 
