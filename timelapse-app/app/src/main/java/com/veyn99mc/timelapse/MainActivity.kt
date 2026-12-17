@@ -44,6 +44,15 @@ import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import android.annotation.SuppressLint
+import android.media.MediaMetadataRetriever
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import java.io.File
@@ -75,9 +84,28 @@ class MainActivity : ComponentActivity() {
     private lateinit var encodeProgress: ProgressBar
     private lateinit var encodeText: TextView
     private lateinit var permissionOverlay: View
+    private lateinit var titleText: TextView
+    private lateinit var subtitleText: TextView
+    private lateinit var modeRow: LinearLayout
+    private lateinit var vortexOptions: LinearLayout
+    private lateinit var vortexAngleRow: LinearLayout
+    private lateinit var vortexSpeedRow: LinearLayout
+
+    private enum class Mode { TIMELAPSE, VORTEX }
+    private var mode = Mode.TIMELAPSE
 
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var activeRecording: Recording? = null
+    private var vortexRawFile: File? = null
+    private var audioPermissionAsked = false
+
+    // Tuy chon Quay Xoay
+    private var vortexAngle = 180f
+    private var vortexDirection = 1 // +1 theo chieu kim dong ho, -1 nguoc lai
+    private var vortexSpeed = 30f // do/giay
+
     private var minZoom = 1f
     private var maxZoom = 1f
     private var currentZoom = 1f
@@ -136,6 +164,17 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    private val audioPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) {
+                Toast.makeText(
+                    this,
+                    "Chưa cấp quyền mic, video xoáy sẽ không có tiếng",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         installCrashHandler()
@@ -157,6 +196,12 @@ class MainActivity : ComponentActivity() {
         encodeProgress = findViewById(R.id.encodeProgress)
         encodeText = findViewById(R.id.encodeText)
         permissionOverlay = findViewById(R.id.permissionOverlay)
+        titleText = findViewById(R.id.titleText)
+        subtitleText = findViewById(R.id.subtitle)
+        modeRow = findViewById(R.id.modeRow)
+        vortexOptions = findViewById(R.id.vortexOptions)
+        vortexAngleRow = findViewById(R.id.vortexAngleRow)
+        vortexSpeedRow = findViewById(R.id.vortexSpeedRow)
 
         previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
 
@@ -165,10 +210,16 @@ class MainActivity : ComponentActivity() {
         styleSideButton(btnLock, false)
         styleSideButton(btnGrid, false)
         buildLensRow()
+        buildModeRow()
+        buildVortexRows()
 
         btnRecord.setOnClickListener {
             if (encoding) return@setOnClickListener
-            if (recording) stopRecording() else startRecording()
+            if (mode == Mode.VORTEX) {
+                if (recording) stopVortexRecording() else startVortexRecording()
+            } else {
+                if (recording) stopRecording() else startRecording()
+            }
         }
         btnLock.setOnClickListener { toggleLock() }
         btnGrid.setOnClickListener {
@@ -402,6 +453,24 @@ class MainActivity : ComponentActivity() {
         previewView.display?.let { capture.targetRotation = it.rotation }
         imageCapture = capture
 
+        // Che do xoay bind VideoCapture thay ImageCapture (bind ca hai de
+        // gay loi stream combination tren nhieu may, nhat la 4K)
+        val videoCap: VideoCapture<Recorder>? = if (mode == Mode.VORTEX) {
+            val qualities = if (use4k) {
+                listOf(Quality.UHD, Quality.FHD, Quality.HD)
+            } else {
+                listOf(Quality.FHD, Quality.HD)
+            }
+            val recorder = Recorder.Builder()
+                .setQualitySelector(QualitySelector.fromOrderedList(qualities))
+                .setAspectRatio(AspectRatio.RATIO_16_9)
+                .build()
+            VideoCapture.withOutput(recorder).also {
+                previewView.display?.let { display -> it.targetRotation = display.rotation }
+            }
+        } else null
+        videoCapture = videoCap
+
         val selector = if (targetCameraId != null) {
             CameraSelector.Builder()
                 .requireLensFacing(CameraSelector.LENS_FACING_BACK)
@@ -415,7 +484,11 @@ class MainActivity : ComponentActivity() {
 
         try {
             provider.unbindAll()
-            camera = provider.bindToLifecycle(this, selector, preview, capture)
+            camera = if (videoCap != null) {
+                provider.bindToLifecycle(this, selector, preview, videoCap)
+            } else {
+                provider.bindToLifecycle(this, selector, preview, capture)
+            }
         } catch (e: Exception) {
             if (targetCameraId != null) {
                 // Mo thang ong vat ly that bai: roi ve camera logical + zoom so
@@ -789,7 +862,7 @@ class MainActivity : ComponentActivity() {
         if (frames.size < 2) {
             Toast.makeText(this, "Quay quá ngắn, chưa đủ khung hình", Toast.LENGTH_SHORT).show()
             statsText.text = "Sẵn sàng"
-            hintText.text = "Bấm để quay · chạm màn hình để lấy nét"
+            hintText.text = readyHint()
             cleanupSession()
             return
         }
@@ -845,7 +918,7 @@ class MainActivity : ComponentActivity() {
                 encoding = false
                 encodingOverlay.visibility = View.GONE
                 statsText.text = "Sẵn sàng"
-                hintText.text = "Bấm để quay · chạm màn hình để lấy nét"
+                hintText.text = readyHint()
                 if (savedUri != null) {
                     lastVideoUri = savedUri
                     if (thumbBitmap != null) {
@@ -868,13 +941,17 @@ class MainActivity : ComponentActivity() {
         }.start()
     }
 
-    private fun saveToMediaStore(tempFile: File): Uri? {
-        val name = "Timelapse_" +
+    private fun saveToMediaStore(
+        tempFile: File,
+        folder: String = "Movies/Timelapse",
+        prefix: String = "Timelapse"
+    ): Uri? {
+        val name = prefix + "_" +
             SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, name)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Timelapse")
+            put(MediaStore.Video.Media.RELATIVE_PATH, folder)
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
         val resolver = contentResolver
@@ -901,6 +978,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateStats() {
+        if (mode == Mode.VORTEX) {
+            val elapsedSec = (System.currentTimeMillis() - recordStartMs) / 1000
+            val elapsed = String.format(
+                Locale.US, "%02d:%02d", elapsedSec / 60, elapsedSec % 60
+            )
+            val dirText = if (vortexDirection > 0) "↻" else "↺"
+            statsText.text = "● $elapsed · xoáy ${vortexAngle.toInt()}° $dirText" +
+                " · ${vortexSpeed.toInt()}°/giây"
+            return
+        }
         val elapsedSec = (System.currentTimeMillis() - recordStartMs) / 1000
         val elapsed = if (elapsedSec >= 3600) {
             String.format(
@@ -920,6 +1007,221 @@ class MainActivity : ComponentActivity() {
         val outputSec = frames.size.toFloat() / FPS
         statsText.text = "● $elapsed · ${frames.size} khung · mỗi $intervalText" +
             " · video ≈ ${String.format(Locale.US, "%.1f", outputSec)}s"
+    }
+
+
+    // ---------- Che do Quay Xoay ----------
+
+    private fun readyHint(): String = if (mode == Mode.VORTEX) {
+        "Để máy yên, bấm quay · khung hình sẽ tự xoay"
+    } else {
+        "Bấm để quay · chạm màn hình để lấy nét"
+    }
+
+    private fun switchMode(newMode: Mode) {
+        if (recording || encoding || mode == newMode) return
+        mode = newMode
+        buildModeRow()
+        vortexOptions.visibility = if (mode == Mode.VORTEX) View.VISIBLE else View.GONE
+        titleText.text = if (mode == Mode.VORTEX) "QUAY XOÁY" else "TIMELAPSE"
+        subtitleText.text = if (mode == Mode.VORTEX) {
+            "Khung hình tự xoay, máy để yên"
+        } else {
+            "Tự giãn khung hình kiểu iPhone"
+        }
+        statsText.text = "Sẵn sàng"
+        hintText.text = readyHint()
+        if (mode == Mode.VORTEX && !audioPermissionAsked &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            audioPermissionAsked = true
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+        // Bind lai use case theo che do (ImageCapture <-> VideoCapture)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            startCamera()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startVortexRecording() {
+        val capture = videoCapture
+        if (capture == null) {
+            Toast.makeText(this, "Camera chưa sẵn sàng", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val rawFile = File(cacheDir, "vortex_raw.mp4").apply { delete() }
+        vortexRawFile = rawFile
+        val hasAudio = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        try {
+            val pending = capture.output.prepareRecording(
+                this, FileOutputOptions.Builder(rawFile).build()
+            )
+            if (hasAudio) pending.withAudioEnabled()
+            recording = true
+            recordStartMs = System.currentTimeMillis()
+            cancelZoomAnimation()
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            acquireWakeLock()
+            updateRecordButton()
+            setControlsEnabled(false)
+            hintText.text = "Đang quay xoáy · để máy yên · bấm nút đỏ để dừng"
+            activeRecording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
+                if (event is VideoRecordEvent.Finalize) {
+                    onVortexFinalize(event, rawFile)
+                }
+            }
+            handler.post(statsRunnable)
+        } catch (e: Exception) {
+            recording = false
+            showCameraError("quay xoáy", e)
+        }
+    }
+
+    private fun stopVortexRecording() {
+        hintText.text = "Đang dừng quay..."
+        try {
+            activeRecording?.stop()
+        } catch (_: Exception) {
+        }
+        activeRecording = null
+    }
+
+    private fun onVortexFinalize(event: VideoRecordEvent.Finalize, rawFile: File) {
+        recording = false
+        handler.removeCallbacks(statsRunnable)
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        releaseWakeLock()
+        updateRecordButton()
+        setControlsEnabled(true)
+        if (event.hasError() || !rawFile.exists() || rawFile.length() == 0L) {
+            statsText.text = "Sẵn sàng"
+            hintText.text = readyHint()
+            Toast.makeText(
+                this,
+                "Quay xoáy thất bại (lỗi ${event.error}), thử lại với 1080p",
+                Toast.LENGTH_LONG
+            ).show()
+            rawFile.delete()
+            return
+        }
+        processVortex(rawFile)
+    }
+
+    private fun processVortex(rawFile: File) {
+        encoding = true
+        encodingOverlay.visibility = View.VISIBLE
+        encodeProgress.progress = 0
+        encodeText.text = "0%"
+        statsText.text = "Đang xử lý xoáy..."
+        val angle = vortexAngle
+        val direction = vortexDirection
+        val speed = vortexSpeed
+        val longEdgeCap = if (use4k) 3840 else 1920
+        Thread {
+            val outTemp = File(cacheDir, "vortex_temp.mp4").apply { delete() }
+            val transcoder = VortexTranscoder(
+                rawFile, outTemp, angle, direction, speed, longEdgeCap
+            )
+            val result = transcoder.transcode { percent ->
+                runOnUiThread {
+                    encodeProgress.progress = percent
+                    encodeText.text = "$percent% · đang xoay khung hình"
+                }
+            }
+            var savedUri: Uri? = null
+            if (result.ok) {
+                savedUri = saveToMediaStore(outTemp, "Movies/QuayXoay", "QuayXoay")
+            }
+            val thumbBitmap = try {
+                val retriever = MediaMetadataRetriever()
+                retriever.setDataSource(
+                    (if (result.ok) outTemp else rawFile).absolutePath
+                )
+                val frame = retriever.getFrameAtTime(500_000)
+                retriever.release()
+                frame
+            } catch (_: Exception) {
+                null
+            }
+            rawFile.delete()
+            outTemp.delete()
+            runOnUiThread {
+                encoding = false
+                encodingOverlay.visibility = View.GONE
+                statsText.text = "Sẵn sàng"
+                hintText.text = readyHint()
+                if (savedUri != null) {
+                    lastVideoUri = savedUri
+                    if (thumbBitmap != null) {
+                        thumbView.setImageBitmap(thumbBitmap)
+                        thumbView.visibility = View.VISIBLE
+                    }
+                    Toast.makeText(
+                        this,
+                        if (result.hasAudio) {
+                            "Đã lưu video vào Movies/QuayXoay"
+                        } else {
+                            "Đã lưu video vào Movies/QuayXoay (không có tiếng)"
+                        },
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "Xử lý xoáy thất bại, thử quay lại với 1080p",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun buildModeRow() {
+        modeRow.removeAllViews()
+        listOf(Mode.TIMELAPSE to "TIMELAPSE", Mode.VORTEX to "QUAY XOÁY")
+            .forEach { (m, label) ->
+                val pill = makePill(label, mode == m, small = true)
+                pill.setOnClickListener { switchMode(m) }
+                modeRow.addView(pill)
+            }
+    }
+
+    private fun buildVortexRows() {
+        vortexAngleRow.removeAllViews()
+        listOf(90f, 180f, 360f).forEach { angle ->
+            val pill = makePill("${angle.toInt()}°", vortexAngle == angle, small = true)
+            pill.setOnClickListener {
+                if (recording || encoding) return@setOnClickListener
+                vortexAngle = angle
+                buildVortexRows()
+            }
+            vortexAngleRow.addView(pill)
+        }
+        vortexSpeedRow.removeAllViews()
+        listOf(1 to "↻", -1 to "↺").forEach { (dir, label) ->
+            val pill = makePill(label, vortexDirection == dir, small = true)
+            pill.setOnClickListener {
+                if (recording || encoding) return@setOnClickListener
+                vortexDirection = dir
+                buildVortexRows()
+            }
+            vortexSpeedRow.addView(pill)
+        }
+        listOf(15f to "Chậm", 30f to "Vừa", 60f to "Nhanh").forEach { (speed, label) ->
+            val pill = makePill(label, vortexSpeed == speed, small = true)
+            pill.setOnClickListener {
+                if (recording || encoding) return@setOnClickListener
+                vortexSpeed = speed
+                buildVortexRows()
+            }
+            vortexSpeedRow.addView(pill)
+        }
     }
 
     // ---------- Giao dien ----------
@@ -1040,6 +1342,8 @@ class MainActivity : ComponentActivity() {
         val alpha = if (enabled) 1f else 0.35f
         lensRow.alpha = alpha
         resRow.alpha = alpha
+        modeRow.alpha = alpha
+        vortexOptions.alpha = alpha
     }
 
     private fun acquireWakeLock() {
