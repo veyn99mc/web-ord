@@ -48,8 +48,11 @@ import kotlin.math.sqrt
  * Pill ↺ la direction = -1, moi dau dao nguoc, ca hai duong cung nguoc
  * chieu kim dong ho.
  *
- * Mot lan quay = dung mot vong 360 do, smootherstep (6p^5-15p^4+10p^3)
- * de bat dau va ket thuc that mem, dau cuoi deu dung thang.
+ * Mot lan quay = dung mot vong 360 do, dau cuoi deu dung thang.
+ * Easing tron 65% tuyen tinh + 35% smootherstep: toc do gan deu nhu
+ * vong lap cua vivo (min 0.65x, max ~1.31x toc do trung binh) thay vi
+ * smootherstep thuan (0 -> 1.875x) khien dau/cuoi gan nhu dung yen roi
+ * giua vong vot nhanh, cam giac khong muot/khung.
  */
 object VortexMotion {
     fun angleAt(elapsedSec: Float, durationSec: Float, direction: Int): Float {
@@ -59,7 +62,8 @@ object VortexMotion {
 
     fun angleForProgress(progress: Float, direction: Int): Float {
         val p = progress.coerceIn(0f, 1f)
-        val eased = p * p * p * (p * (p * 6f - 15f) + 10f)
+        val smoother = p * p * p * (p * (p * 6f - 15f) + 10f)
+        val eased = 0.65f * p + 0.35f * smoother
         return direction * 360f * eased
     }
 }
@@ -151,7 +155,8 @@ class VortexTranscoder(
             } catch (_: Exception) {
             }
             if (fps <= 0) fps = 30
-            return VideoInfo(width, height, ((rotation % 360) + 360) % 360, durationUs, fps)
+            val normRot = (((rotation % 360) + 360) % 360 + 45) / 90 * 90 % 360
+            return VideoInfo(width, height, normRot, durationUs, fps)
         } catch (e: Exception) {
             e.printStackTrace()
             return null
@@ -199,7 +204,11 @@ class VortexTranscoder(
         // ti le output sau lam tron chan de khong meo du 0.1%
         val cropWinW = cropW
         val cropWinH = cropW * outH.toFloat() / outW.toFloat()
-        val bitrate = (outW.toLong() * outH * info.fps * 0.18).toInt()
+        // Xuat luoi 60fps: goc xoay noi suy theo timestamp tung khung
+        // xuat, ke ca khi nguon 30fps, de vong xoay muot khong khuc.
+        val outFps = if (info.fps >= 25) 60 else info.fps.coerceAtLeast(1)
+        val frameDurUs = 1_000_000L / outFps
+        val bitrate = (outW.toLong() * outH * outFps * 0.12).toInt()
             .coerceIn(4_000_000, 40_000_000)
 
         val extractor = MediaExtractor()
@@ -234,7 +243,7 @@ class VortexTranscoder(
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, info.fps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, outFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             }
             encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -252,8 +261,45 @@ class VortexTranscoder(
             surfaceTexture.setOnFrameAvailableListener { frameSync.signal() }
             decoderSurface = Surface(surfaceTexture)
 
+            // ROOT CAUSE loi lech 90 do o v1.8: format tu MediaExtractor
+            // chua KEY_ROTATION, va decoder tren vivo TU xoay khung khi
+            // render len Surface theo metadata do. Shader lai xoay them
+            // mot lan nua theo uRotMatrix -> xoay hai lan, canh bat dau
+            // nam ngang (+90 do theo kim dong ho), chi dung thang khi
+            // goc vong toi 270 do (~6-7 giay). Cach sua: dua vao decoder
+            // format KHONG co KEY_ROTATION de lay buffer tho nguyen ban,
+            // chi shader xoay mot lan duy nhat theo bang duoi day.
+            // Bang kiem chung (diem tren-giua khung dung thang, uv v=1
+            // la mep tren; su/sv la UV buffer tho, sv=1 mep tren buffer):
+            //  rot=0:   (su,sv)=(u,v)       tren-giua -> tren-giua buffer
+            //  rot=90:  (su,sv)=(1-v,u)     tren-giua -> trai-giua buffer
+            //           (buffer xoay 90 CW thi mep trai thanh mep tren)
+            //  rot=180: (su,sv)=(1-u,1-v)   tren-giua -> duoi-giua buffer
+            //  rot=270: (su,sv)=(v,1-u)     tren-giua -> phai-giua buffer
+            //           (buffer xoay 270 CW thi mep phai thanh mep tren)
+            // o goc vong 0 canh dung thang dung nhu preview idle, ca
+            // khi cam doc (rot 90/270) lan cam ngang (rot 0/180).
+            val decoderFormat = MediaFormat.createVideoFormat(
+                mime, info.width, info.height
+            )
+            for (key in listOf("csd-0", "csd-1", "csd-2")) {
+                if (inputFormat.containsKey(key)) {
+                    inputFormat.getByteBuffer(key)?.let {
+                        decoderFormat.setByteBuffer(key, it)
+                    }
+                }
+            }
+            if (inputFormat.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                decoderFormat.setInteger(
+                    MediaFormat.KEY_FRAME_RATE,
+                    inputFormat.getInteger(MediaFormat.KEY_FRAME_RATE)
+                )
+            }
+            decoderFormat.setInteger(
+                MediaFormat.KEY_MAX_INPUT_SIZE, info.width * info.height * 3 / 2
+            )
             decoder = MediaCodec.createDecoderByType(mime)
-            decoder.configure(inputFormat, decoderSurface, null, 0)
+            decoder.configure(decoderFormat, decoderSurface, null, 0)
             decoder.start()
 
             muxer = MediaMuxer(tempVideo.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -291,6 +337,8 @@ class VortexTranscoder(
 
             var inputDone = false
             var outputDone = false
+            var nextGridUs = -1L
+            var lastDecodedPtsUs = -1L
             while (!outputDone) {
                 if (!inputDone) {
                     val inIndex = decoder.dequeueInputBuffer(10_000)
@@ -330,26 +378,65 @@ class VortexTranscoder(
                             frameSync.await()
                             surfaceTexture.updateTexImage()
                             val ptsUs = bufferInfo.presentationTimeUs
-                            val angle = angleAt(ptsUs, info.durationUs)
-                            renderer.draw(
-                                surfaceTexture,
-                                angle,
-                                cropWinW / 2f,
-                                cropWinH / 2f,
-                                dispW / 2f,
-                                dispH / 2f
-                            )
-                            egl.setPresentationTime(ptsUs * 1000)
-                            egl.swapBuffers()
-                            if (info.durationUs > 0) {
-                                onProgress(
-                                    (ptsUs * 100 / info.durationUs).toInt().coerceIn(0, 100)
-                                )
+                            // Bo khung trung timestamp / khong don dieu de
+                            // goc khong nhay va muxer khong loi thu tu.
+                            if (ptsUs > lastDecodedPtsUs) {
+                                lastDecodedPtsUs = ptsUs
+                                if (nextGridUs < 0) nextGridUs = ptsUs
+                                // Phat khung tren luoi deu outFps: neu nguon
+                                // rot khung (VFR), van phat khung noi suy
+                                // goc bang texture hien tai de vong xoay
+                                // tiep tuc muot thay vi khuc lai.
+                                var emitted = 0
+                                while (nextGridUs <= ptsUs && emitted < 90) {
+                                    renderer.draw(
+                                        surfaceTexture,
+                                        angleAt(nextGridUs, info.durationUs),
+                                        cropWinW / 2f,
+                                        cropWinH / 2f,
+                                        dispW / 2f,
+                                        dispH / 2f
+                                    )
+                                    egl.setPresentationTime(nextGridUs * 1000)
+                                    egl.swapBuffers()
+                                    nextGridUs += frameDurUs
+                                    emitted++
+                                }
+                                if (nextGridUs <= ptsUs) {
+                                    nextGridUs = ptsUs + frameDurUs
+                                }
+                                if (info.durationUs > 0) {
+                                    onProgress(
+                                        (ptsUs * 100 / info.durationUs)
+                                            .toInt().coerceIn(0, 100)
+                                    )
+                                }
                             }
                         }
                         drainEncoder(false)
                         if (isEos) outputDone = true
                     }
+                }
+            }
+            // Phat not cac khung luoi cuoi toi het duration de vong ket
+            // thuc dung 360 do (dung thang) bang texture khung cuoi.
+            if (nextGridUs >= 0 && info.durationUs > 0 &&
+                nextGridUs <= info.durationUs
+            ) {
+                var emitted = 0
+                while (nextGridUs <= info.durationUs && emitted < 90) {
+                    renderer.draw(
+                        surfaceTexture,
+                        angleAt(nextGridUs, info.durationUs),
+                        cropWinW / 2f,
+                        cropWinH / 2f,
+                        dispW / 2f,
+                        dispH / 2f
+                    )
+                    egl.setPresentationTime(nextGridUs * 1000)
+                    egl.swapBuffers()
+                    nextGridUs += frameDurUs
+                    emitted++
                 }
             }
             drainEncoder(true)

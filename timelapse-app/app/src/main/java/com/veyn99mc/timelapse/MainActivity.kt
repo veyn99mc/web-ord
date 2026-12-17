@@ -13,6 +13,7 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -20,6 +21,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.util.Range
 import android.util.Size
 import android.view.Choreographer
 import android.view.MotionEvent
@@ -34,6 +36,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
@@ -140,6 +143,11 @@ class MainActivity : ComponentActivity() {
     private var boundLensRatio = 1f
 
     private var use4k = false
+    // Da chon pill chat luong trong che do xoay chua; chua chon thi vao
+    // Quay Xoay mac dinh 4K de video xuat du 1080x1920 / 1920x1080.
+    private var vortexQualityChosen = false
+    // FPS yeu cau khi quay xoay (60 neu cam ho tro, khong thi 30)
+    private var vortexCaptureFps = 60
     private var aeAfLocked = false
     private var gridOn = false
 
@@ -666,7 +674,41 @@ class MainActivity : ComponentActivity() {
                 .setQualitySelector(QualitySelector.fromOrderedList(qualities))
                 .setAspectRatio(AspectRatio.RATIO_4_3)
                 .build()
-            VideoCapture.withOutput(recorder).also {
+            val builder = VideoCapture.Builder(recorder)
+            // 60fps tron goi theo yeu cau: yeu cau AE range co dinh
+            // 60-60 neu cam bao ho tro (CONTROL_AE_AVAILABLE_TARGET_
+            // FPS_RANGES co upper >= 60), khong thi 30-30. Recorder
+            // 1.4.1 chua co setTargetFrameRate nen dung Camera2Interop.
+            // Danh doi: pill 4K giu UHD 4:3 truoc de xuat du 1080x1920;
+            // neu HAL khong ghep duoc UHD 4:3 + 60fps thi no co the tu
+            // ha fps nguon, luc do pill 1080p (FHD 4:3) de dat 60 that
+            // hon. Du nguon 30 hay 60, VortexTranscoder van xuat luoi
+            // 60fps co dinh, goc tinh tung khung 60Hz.
+            vortexCaptureFps = try {
+                val infos = provider.availableCameraInfos
+                val info = infos.firstOrNull {
+                    targetCameraId != null &&
+                        Camera2CameraInfo.from(it).cameraId == targetCameraId
+                } ?: infos.firstOrNull {
+                    it.lensFacing == CameraSelector.LENS_FACING_BACK
+                }
+                val ranges = info?.let {
+                    Camera2CameraInfo.from(it).getCameraCharacteristic(
+                        CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
+                    )
+                }
+                if (ranges?.any { it.upper >= 60 } == true) 60 else 30
+            } catch (_: Exception) {
+                30
+            }
+            try {
+                Camera2Interop.Extender(builder).setCaptureRequestOption(
+                    CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                    Range(vortexCaptureFps, vortexCaptureFps)
+                )
+            } catch (_: Exception) {
+            }
+            builder.build().also {
                 previewView.display?.let { display -> it.targetRotation = display.rotation }
             }
         } else null
@@ -1137,9 +1179,9 @@ class MainActivity : ComponentActivity() {
             val dirText = if (vortexDirection > 0) "↻" else "↺"
             statsText.text = String.format(
                 Locale.US,
-                "● %.1f/%.0fs · còn %.1fs · %d%% · xoáy %s",
+                "● %.1f/%.0fs · còn %.1fs · %d%% · xoáy %s · %dfps",
                 min(elapsedSec, vortexDurationSec), vortexDurationSec,
-                remainSec, (progress * 100).toInt(), dirText
+                remainSec, (progress * 100).toInt(), dirText, vortexCaptureFps
             )
             return
         }
@@ -1177,6 +1219,10 @@ class MainActivity : ComponentActivity() {
         if (recording || encoding || mode == newMode) return
         mode = newMode
         if (mode == Mode.VORTEX) {
+            if (!vortexQualityChosen) {
+                use4k = true
+                buildResolutionRow()
+            }
             previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
             showVortexPreviewStatic()
         } else {
@@ -1458,6 +1504,7 @@ class MainActivity : ComponentActivity() {
             pill.setOnClickListener {
                 if (recording || encoding || use4k == is4k) return@setOnClickListener
                 use4k = is4k
+                if (mode == Mode.VORTEX) vortexQualityChosen = true
                 buildResolutionRow()
                 // startCamera bind lai dung ong kinh dang chon
                 startCamera()
