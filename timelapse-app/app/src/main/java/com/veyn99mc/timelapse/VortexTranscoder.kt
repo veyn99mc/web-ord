@@ -19,21 +19,24 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
-import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
- * Quay Xoay (Vortex Shot): doc MP4 quay thuong, ve lai tung khung hinh qua
- * OpenGL voi goc xoay tang dan theo thoi gian (may dung yen, khung hinh tu
- * xoay), phong to vua du de khong lo goc den, encode lai H.264 roi remux
- * kem track tieng AAC goc (copy nguyen, khong encode lai tieng).
+ * Quay Xoay (Vortex Shot) v1.6, lam giong app doi thu: nguon quay FULL khung
+ * 4:3 (khung dung khi cam doc), xuat video NGANG 16:9 bang cach crop mot cua
+ * so 16:9 xoay dan ben trong khung nguon. Cua so crop la khung 16:9 lon nhat
+ * ma duong cheo van nam trong canh ngan khung nguon
+ * (cropW = min(W,H)/sqrt(1+(9/16)^2)) nen xoay o goc nao cung du hinh,
+ * khong lo goc den, khong phong to gay meo. Output cap 1920x1080.
  *
  * Goc xoay chay kieu ping-pong: 0 -> totalAngle -> 0 -> totalAngle... nen
  * khong bi nhay hinh o diem lap lai nhu khi reset thang tu 180 ve 0.
- * Scale cover thay doi mem theo goc (scale co dinh o muc te nhat se phai
- * zoom ~1.78x voi khung 16:9, mat net rat nhieu).
+ * [startOffsetSec]: pha goc tai luc bat dau quay (preview da chay san tu
+ * truoc) de goc trong video khop goc khung crop tren preview luc bam quay.
+ * Remux kem track tieng AAC goc (copy nguyen, khong encode lai tieng).
  */
 class VortexTranscoder(
     private val inputFile: File,
@@ -42,7 +45,7 @@ class VortexTranscoder(
     /** +1 = xoay theo chieu kim dong ho, -1 = nguoc chieu */
     private val direction: Int,
     private val speedDegPerSec: Float,
-    private val maxLongEdge: Int
+    private val startOffsetSec: Float = 0f
 ) {
 
     /** Tra ve true neu xuat thanh cong. [hasAudio] bao co copy duoc tieng khong. */
@@ -123,30 +126,11 @@ class VortexTranscoder(
     /** Goc xoay (do, duong = theo chieu kim dong ho) tai thoi diem [seconds]. */
     private fun angleAt(seconds: Float): Float {
         if (totalAngleDeg <= 0f) return 0f
-        val travelled = speedDegPerSec * seconds
+        val travelled = speedDegPerSec * (startOffsetSec + seconds)
         val cycle = 2f * totalAngleDeg
         val phase = travelled % cycle
         val magnitude = if (phase <= totalAngleDeg) phase else cycle - phase
         return direction * magnitude
-    }
-
-    /**
-     * Scale nho nhat de khung da xoay [angleDeg] van phu kin khung xuat
-     * ti le [aspect] (rong/cao), khong lo goc den. Dieu kien tu 4 goc khung xuat
-     * phai nam trong khung nguon da xoay.
-     */
-    private fun coverScale(angleDeg: Float, aspect: Float): Float {
-        val rad = Math.toRadians(abs(angleDeg).toDouble())
-        val c = cos(rad).toFloat()
-        val s = sin(rad).toFloat()
-        // Goc khung xuat p=(±aspect,±1), q = R(angle)*p/scale phai nam trong
-        // khung nguon |q.x|<=aspect, |q.y|<=1:
-        //   scale >= c + s/aspect   (tu |q.x|)
-        //   scale >= aspect*s + c   (tu |q.y|)
-        // Ban 1.4 viet nham so hang thu hai thanh |c - aspect*s| nen o khung
-        // ngang 16:9 scale bi thieu nang (45 do: 1.10 thay vi 1.96), UV vuot
-        // khoi [0,1] va CLAMP_TO_EDGE keo lech pixel o mep thanh vet meo khung.
-        return max(c + s / aspect, aspect * s + c).coerceAtLeast(1f)
     }
 
     private fun transcodeVideo(
@@ -154,16 +138,19 @@ class VortexTranscoder(
         info: VideoInfo,
         onProgress: (percent: Int) -> Unit
     ): Boolean {
-        var outW = info.displayWidth
-        var outH = info.displayHeight
-        val longEdge = max(outW, outH)
-        if (longEdge > maxLongEdge) {
-            val scale = maxLongEdge.toFloat() / longEdge
-            outW = (outW * scale).toInt()
-            outH = (outH * scale).toInt()
-        }
+        // Cua so crop ngang 16:9 lon nhat xoay duoc moi goc trong khung
+        // nguon hien thi (display): duong cheo cua so = canh ngan khung nguon.
+        val dispW = info.displayWidth.toFloat()
+        val dispH = info.displayHeight.toFloat()
+        val cropW = minOf(dispW, dispH) / sqrt(1f + (9f / 16f) * (9f / 16f))
+        var outW = minOf(1920f, cropW).toInt()
         outW = max(2, outW / 2 * 2)
+        var outH = (outW * 9f / 16f).toInt()
         outH = max(2, outH / 2 * 2)
+        // Kich thuoc cua so crop tren khung nguon (pixel), ti le khop dung
+        // ti le output sau lam tron chan de khong meo du 0.1%
+        val cropWinW = cropW
+        val cropWinH = cropW * outH.toFloat() / outW.toFloat()
         val bitrate = (outW.toLong() * outH * info.fps * 0.18).toInt()
             .coerceIn(4_000_000, 40_000_000)
 
@@ -256,7 +243,6 @@ class VortexTranscoder(
 
             var inputDone = false
             var outputDone = false
-            val aspect = outW.toFloat() / outH.toFloat()
             while (!outputDone) {
                 if (!inputDone) {
                     val inIndex = decoder.dequeueInputBuffer(10_000)
@@ -299,9 +285,11 @@ class VortexTranscoder(
                             val angle = angleAt(ptsUs / 1_000_000f)
                             renderer.draw(
                                 surfaceTexture,
-                                aspect,
                                 angle,
-                                coverScale(angle, aspect)
+                                cropWinW / 2f,
+                                cropWinH / 2f,
+                                dispW / 2f,
+                                dispH / 2f
                             )
                             egl.setPresentationTime(ptsUs * 1000)
                             egl.swapBuffers()
@@ -497,9 +485,9 @@ class VortexTranscoder(
             private set
         private var program = 0
         private var positionHandle = 0
-        private var aspectHandle = 0
         private var cosSinHandle = 0
-        private var scaleHandle = 0
+        private var cropHalfHandle = 0
+        private var displayHalfHandle = 0
         private var stMatrixHandle = 0
         private var rotMatrixHandle = 0
         private val stMatrix = FloatArray(16)
@@ -513,23 +501,23 @@ class VortexTranscoder(
                 GLES20.GL_VERTEX_SHADER,
                 """
                 attribute vec4 aPosition;
-                uniform float uAspect;
                 uniform vec2 uCosSin;
-                uniform float uScale;
+                uniform vec2 uCropHalf;
+                uniform vec2 uDisplayHalf;
                 uniform mat4 uSTMatrix;
                 uniform mat3 uRotMatrix;
                 varying vec2 vTexCoord;
                 void main() {
                     gl_Position = aPosition;
-                    // Toa do khung xuat trong khong gian ti le (y chuan hoa -1..1)
-                    vec2 p = vec2(aPosition.x * uAspect, aPosition.y);
-                    // Xoay nguoc goc xoáy de lay mau tu khung nguon dung thang.
-                    // Goc duong = theo chieu kim dong ho tren man hinh (y huong len
-                    // trong GL nen dau nguoc voi he toa do anh thong thuong).
+                    // Diem trong cua so crop (pixel khung hien thi, tam = 0,0)
+                    vec2 p = aPosition.xy * uCropHalf;
+                    // Xoay cua so crop trong khung nguon dung thang. Goc duong
+                    // = noi dung video xoay theo chieu kim dong ho (cua so crop
+                    // tren khung nguon xoay nguoc lai, khop overlay preview).
                     float c = uCosSin.x;
                     float s = uCosSin.y;
-                    vec2 q = vec2(c * p.x - s * p.y, s * p.x + c * p.y) / uScale;
-                    vec2 uv = vec2(q.x / uAspect * 0.5 + 0.5, q.y * 0.5 + 0.5);
+                    vec2 q = vec2(c * p.x - s * p.y, s * p.x + c * p.y);
+                    vec2 uv = q / uDisplayHalf * 0.5 + 0.5;
                     // Doi UV khung dung thang sang UV buffer goc theo rotation metadata
                     vec2 srcUv = (uRotMatrix * vec3(uv, 1.0)).xy;
                     vTexCoord = (uSTMatrix * vec4(srcUv, 0.0, 1.0)).xy;
@@ -553,9 +541,9 @@ class VortexTranscoder(
             GLES20.glAttachShader(program, fragmentShader)
             GLES20.glLinkProgram(program)
             positionHandle = GLES20.glGetAttribLocation(program, "aPosition")
-            aspectHandle = GLES20.glGetUniformLocation(program, "uAspect")
             cosSinHandle = GLES20.glGetUniformLocation(program, "uCosSin")
-            scaleHandle = GLES20.glGetUniformLocation(program, "uScale")
+            cropHalfHandle = GLES20.glGetUniformLocation(program, "uCropHalf")
+            displayHalfHandle = GLES20.glGetUniformLocation(program, "uDisplayHalf")
             stMatrixHandle = GLES20.glGetUniformLocation(program, "uSTMatrix")
             rotMatrixHandle = GLES20.glGetUniformLocation(program, "uRotMatrix")
 
@@ -595,7 +583,14 @@ class VortexTranscoder(
             GLES20.glUniformMatrix3fv(rotMatrixHandle, 1, false, rot, 0)
         }
 
-        fun draw(surfaceTexture: SurfaceTexture, aspect: Float, angleDeg: Float, scale: Float) {
+        fun draw(
+            surfaceTexture: SurfaceTexture,
+            angleDeg: Float,
+            cropHalfW: Float,
+            cropHalfH: Float,
+            displayHalfW: Float,
+            displayHalfH: Float
+        ) {
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             GLES20.glUseProgram(program)
@@ -604,9 +599,9 @@ class VortexTranscoder(
             surfaceTexture.getTransformMatrix(stMatrix)
             GLES20.glUniformMatrix4fv(stMatrixHandle, 1, false, stMatrix, 0)
             val rad = Math.toRadians(angleDeg.toDouble())
-            GLES20.glUniform1f(aspectHandle, aspect)
             GLES20.glUniform2f(cosSinHandle, cos(rad).toFloat(), sin(rad).toFloat())
-            GLES20.glUniform1f(scaleHandle, scale)
+            GLES20.glUniform2f(cropHalfHandle, cropHalfW, cropHalfH)
+            GLES20.glUniform2f(displayHalfHandle, displayHalfW, displayHalfH)
             GLES20.glEnableVertexAttribArray(positionHandle)
             GLES20.glVertexAttribPointer(positionHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
