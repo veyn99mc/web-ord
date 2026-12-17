@@ -32,20 +32,16 @@ import kotlin.math.sqrt
  * (cropW = min(W,H)/sqrt(1+(9/16)^2)) nen xoay o goc nao cung du hinh,
  * khong lo goc den, khong phong to gay meo. Output cap 1920x1080.
  *
- * Goc xoay chay kieu ping-pong: 0 -> totalAngle -> 0 -> totalAngle... nen
- * khong bi nhay hinh o diem lap lai nhu khi reset thang tu 180 ve 0.
- * [startOffsetSec]: pha goc tai luc bat dau quay (preview da chay san tu
- * truoc) de goc trong video khop goc khung crop tren preview luc bam quay.
+ * Goc xoay lien tuc mot chieu: angle(t) = direction * speed * t (mod 360),
+ * bat dau tu 0 luc bam quay, khop preview.
  * Remux kem track tieng AAC goc (copy nguyen, khong encode lai tieng).
  */
 class VortexTranscoder(
     private val inputFile: File,
     private val outputFile: File,
-    private val totalAngleDeg: Float,
     /** +1 = xoay theo chieu kim dong ho, -1 = nguoc chieu */
     private val direction: Int,
-    private val speedDegPerSec: Float,
-    private val startOffsetSec: Float = 0f
+    private val speedDegPerSec: Float
 ) {
 
     /** Tra ve true neu xuat thanh cong. [hasAudio] bao co copy duoc tieng khong. */
@@ -125,12 +121,7 @@ class VortexTranscoder(
 
     /** Goc xoay (do, duong = theo chieu kim dong ho) tai thoi diem [seconds]. */
     private fun angleAt(seconds: Float): Float {
-        if (totalAngleDeg <= 0f) return 0f
-        val travelled = speedDegPerSec * (startOffsetSec + seconds)
-        val cycle = 2f * totalAngleDeg
-        val phase = travelled % cycle
-        val magnitude = if (phase <= totalAngleDeg) phase else cycle - phase
-        return direction * magnitude
+        return direction * ((speedDegPerSec * seconds) % 360f)
     }
 
     private fun transcodeVideo(
