@@ -15,13 +15,6 @@
         android:layout_height="match_parent"
         android:visibility="gone" />
 
-    <!-- Lop phu Quay Xoay: lam toi ngoai khung crop ngang dang xoay -->
-    <com.veyn99mc.timelapse.VortexOverlayView
-        android:id="@+id/vortexOverlay"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:visibility="gone" />
-
     <!-- Thanh tren -->
     <LinearLayout
         android:layout_width="match_parent"
@@ -144,6 +137,7 @@
         <TextView
             android:id="@+id/stats"
             android:layout_width="wrap_content"
+            android:minWidth="280dp"
             android:layout_height="wrap_content"
             android:fontFamily="monospace"
             android:gravity="center"

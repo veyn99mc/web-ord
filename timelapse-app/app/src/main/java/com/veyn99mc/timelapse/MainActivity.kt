@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -17,8 +18,10 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Size
+import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
@@ -65,6 +68,8 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
 
 class MainActivity : ComponentActivity() {
 
@@ -88,7 +93,6 @@ class MainActivity : ComponentActivity() {
     private lateinit var modeRow: LinearLayout
     private lateinit var vortexOptions: LinearLayout
     private lateinit var vortexSpeedRow: LinearLayout
-    private lateinit var vortexOverlay: VortexOverlayView
 
     private enum class Mode { TIMELAPSE, VORTEX }
     private var mode = Mode.TIMELAPSE
@@ -100,9 +104,17 @@ class MainActivity : ComponentActivity() {
     private var vortexRawFile: File? = null
     private var audioPermissionAsked = false
 
-    // Tuy chon Quay Xoay
+    // Tuy chon Quay Xoay: mot lan bam = dung mot vong 360 do.
     private var vortexDirection = 1 // +1 theo chieu kim dong ho, -1 nguoc lai
-    private var vortexSpeed = 30f // do/giay
+    private var vortexDurationSec = 10f // thoi gian cua mot vong
+    private var vortexCancelled = false
+    private var vortexAutoStopping = false
+    private var previewDisplayAspect = 0.75f
+    private var vortexPreviewAngleDeg = 0f
+    private var vortexPreviewScale = 1f
+    // Huong xuat video chot luc bam quay: doc 9:16 hay ngang 16:9
+    private var vortexOutputLandscape = false
+    private var vortexReturnAnimator: ValueAnimator? = null
 
     private var minZoom = 1f
     private var maxZoom = 1f
@@ -147,70 +159,165 @@ class MainActivity : ComponentActivity() {
         override fun run() {
             if (recording) {
                 updateStats()
-                handler.postDelayed(this, 250)
+                handler.postDelayed(this, if (mode == Mode.VORTEX) 100 else 250)
             }
         }
     }
 
-    // Preview Quay Xoay: khi chua quay, khung crop ngang dung yen o 0 do
-    // de canh khung. Chi khi bam quay khung moi bat dau xoay tu 0, khop
-    // goc video xuat ra. Dung quay thi khung xoay muot ve 0.
-    private var vortexAnimStartMs = 0L
-    private var vortexReturnAnimator: ValueAnimator? = null
-    private val vortexOverlayRunnable = object : Runnable {
-        override fun run() {
+    // Preview Quay Xoay kieu vivo Vortex Shot: preview doc full khung,
+    // noi dung canh xoay trong khung. Idle dung yen dung thang o goc 0 voi
+    // cung khung crop doc 9:16 se xuat ra; bam quay moi xoay dung mot vong.
+    private var vortexAnimStartUptimeMs = 0L
+    private val vortexPreviewFrameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
             if (mode != Mode.VORTEX || !recording) return
-            val elapsedSec = (System.currentTimeMillis() - vortexAnimStartMs) / 1000f
-            vortexOverlay.angleDeg = vortexAngleAt(elapsedSec)
-            handler.postDelayed(this, 16)
+            // Goc tinh tu thoi gian thuc tai dung frame vsync, khong cong don
+            // tung buoc nen khong bi giat/step khi frame bi tre.
+            val elapsedSec =
+                (frameTimeNanos / 1_000_000L - vortexAnimStartUptimeMs) / 1000f
+            updateVortexPreviewTransform(
+                VortexMotion.angleAt(elapsedSec, vortexDurationSec, vortexDirection)
+            )
+            if (recording) {
+                Choreographer.getInstance().postFrameCallback(this)
+            }
+        }
+    }
+    private val vortexAutoStopRunnable = Runnable {
+        if (mode == Mode.VORTEX && recording && !vortexCancelled) {
+            stopVortexRecording(autoStop = true)
         }
     }
 
-    /** Goc xoay tai thoi diem [seconds], giong het VortexTranscoder.angleAt. */
-    private fun vortexAngleAt(seconds: Float): Float {
-        // Xoay tron lien tuc mot chieu, khong giat nguoc
-        return vortexDirection * ((vortexSpeed * seconds) % 360f)
+    /**
+     * Bien doi PreviewView de preview khop khung crop doc 9:16 cua video
+     * xuat ra. Nguon preview la khung 4:3 FIT_CENTER; cua so crop doc lon
+     * nhat xoay duoc moi goc co be rong min(fitW,fitH)/sqrt(1+(16/9)^2).
+     * Phong deu (scale khong doi theo goc) de cua so do lap day man hinh va
+     * xoay ca anh nguon theo [angleDeg]: cua so crop trong nguon dang xoay
+     * nguoc chieu noi dung, nen xoay anh nguon theo chieu noi dung se dua
+     * cua so ve dung thang, noi dung ben trong xoay dung [angleDeg].
+     * Android View.rotation duong = theo chieu kim dong ho, cung quy uoc
+     * VortexMotion/VortexTranscoder (duong = noi dung xoay theo kim dong ho).
+     */
+    private fun updateVortexPreviewTransform(angleDeg: Float) {
+        if (mode != Mode.VORTEX) {
+            resetPreviewTransform()
+            return
+        }
+        val viewW = previewView.width.toFloat()
+        val viewH = previewView.height.toFloat()
+        if (viewW <= 0f || viewH <= 0f) {
+            previewView.post { updateVortexPreviewTransform(angleDeg) }
+            return
+        }
+        val fitW: Float
+        val fitH: Float
+        if (viewW / viewH > previewDisplayAspect) {
+            fitH = viewH
+            fitW = viewH * previewDisplayAspect
+        } else {
+            fitW = viewW
+            fitH = viewW / previewDisplayAspect
+        }
+        // Ti le khung xuat theo huong cam may: doc 9:16, ngang 16:9.
+        // cropW = minDim / sqrt(1 + (1/cropAspect)^2), duong cheo khung
+        // crop = canh ngan khung nguon nen xoay goc nao cung du hinh.
+        val cropAspect = if (isVortexLandscape()) 16f / 9f else 9f / 16f
+        val cropW = min(fitW, fitH) / sqrt(1f + (1f / cropAspect) * (1f / cropAspect))
+        val cropH = cropW / cropAspect
+        val scale = max(viewW / cropW, viewH / cropH)
+        vortexPreviewAngleDeg = angleDeg
+        vortexPreviewScale = scale
+        previewView.pivotX = viewW / 2f
+        previewView.pivotY = viewH / 2f
+        previewView.rotation = angleDeg
+        previewView.scaleX = scale
+        previewView.scaleY = scale
     }
 
-    /** Hien khung crop dung yen o 0 do (trang thai chua quay). */
-    private fun showVortexOverlayStatic() {
-        handler.removeCallbacks(vortexOverlayRunnable)
+    private fun resetPreviewTransform() {
+        vortexPreviewAngleDeg = 0f
+        vortexPreviewScale = 1f
+        if (::previewView.isInitialized) {
+            previewView.rotation = 0f
+            previewView.scaleX = 1f
+            previewView.scaleY = 1f
+        }
+    }
+
+    /**
+     * Huong khung xuat: luc dang quay thi chot theo huong cam may luc bam
+     * quay; luc idle thi theo huong hien tai de preview khop truoc.
+     */
+    private fun isVortexLandscape(): Boolean {
+        return if (recording && mode == Mode.VORTEX) {
+            vortexOutputLandscape
+        } else {
+            previewView.width > previewView.height
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (mode == Mode.VORTEX && !recording && !encoding) {
+            // Xoay may luc idle: bind lai de targetRotation/aspect dung huong
+            // moi, preview tinh lai khung crop theo huong do.
+            previewView.post {
+                if (ContextCompat.checkSelfPermission(
+                        this, Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    startCamera()
+                }
+                showVortexPreviewStatic()
+            }
+        }
+    }
+
+    /** Idle Quay Xoay: khung dung thang, dung yen o 0 do. */
+    private fun showVortexPreviewStatic() {
+        Choreographer.getInstance().removeFrameCallback(vortexPreviewFrameCallback)
         vortexReturnAnimator?.cancel()
         vortexReturnAnimator = null
-        vortexOverlay.angleDeg = 0f
-        vortexOverlay.visibility = View.VISIBLE
+        updateVortexPreviewTransform(0f)
     }
 
-    /** Bat dau xoay khung crop, goi dung luc bam quay, pha goc tu 0. */
-    private fun startVortexOverlayAnimation() {
-        handler.removeCallbacks(vortexOverlayRunnable)
+    /** Bat dau xoay preview, goi dung luc bam quay, pha goc tu 0. */
+    private fun startVortexPreviewAnimation() {
+        Choreographer.getInstance().removeFrameCallback(vortexPreviewFrameCallback)
         vortexReturnAnimator?.cancel()
         vortexReturnAnimator = null
-        vortexAnimStartMs = recordStartMs
-        vortexOverlay.angleDeg = 0f
-        vortexOverlay.visibility = View.VISIBLE
-        handler.post(vortexOverlayRunnable)
+        vortexAnimStartUptimeMs = SystemClock.uptimeMillis()
+        updateVortexPreviewTransform(0f)
+        Choreographer.getInstance().postFrameCallback(vortexPreviewFrameCallback)
     }
 
-    /** Dung xoay, dua khung ve 0 do muot trong ~300ms. */
-    private fun returnVortexOverlayToZero() {
-        handler.removeCallbacks(vortexOverlayRunnable)
+    private fun stopVortexPreviewAnimation() {
+        Choreographer.getInstance().removeFrameCallback(vortexPreviewFrameCallback)
         vortexReturnAnimator?.cancel()
-        val from = ((vortexOverlay.angleDeg + 180f) % 360f + 360f) % 360f - 180f
-        if (from == 0f) return
-        vortexReturnAnimator = ValueAnimator.ofFloat(from, 0f).apply {
-            duration = 300
-            addUpdateListener { vortexOverlay.angleDeg = it.animatedValue as Float }
+        vortexReturnAnimator = null
+        if (mode == Mode.VORTEX) updateVortexPreviewTransform(0f) else resetPreviewTransform()
+    }
+
+    /** Huy giua vong: khung preview xoay mem ve dung thang gan nhat. */
+    private fun returnVortexPreviewToUpright() {
+        Choreographer.getInstance().removeFrameCallback(vortexPreviewFrameCallback)
+        vortexReturnAnimator?.cancel()
+        val from = vortexPreviewAngleDeg
+        val target = Math.round(from / 360f) * 360f
+        if (from == target) {
+            updateVortexPreviewTransform(0f)
+            return
+        }
+        vortexReturnAnimator = ValueAnimator.ofFloat(from, target).apply {
+            duration = 320
+            interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener {
+                updateVortexPreviewTransform(it.animatedValue as Float)
+            }
             start()
         }
-    }
-
-    private fun stopVortexOverlay() {
-        handler.removeCallbacks(vortexOverlayRunnable)
-        vortexReturnAnimator?.cancel()
-        vortexReturnAnimator = null
-        vortexOverlay.angleDeg = 0f
-        vortexOverlay.visibility = View.GONE
     }
 
     private val permissionLauncher =
@@ -260,7 +367,6 @@ class MainActivity : ComponentActivity() {
         modeRow = findViewById(R.id.modeRow)
         vortexOptions = findViewById(R.id.vortexOptions)
         vortexSpeedRow = findViewById(R.id.vortexSpeedRow)
-        vortexOverlay = findViewById(R.id.vortexOverlay)
 
         previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
         // COMPATIBLE dung TextureView: view transform (rotation/scale) cua
@@ -279,7 +385,7 @@ class MainActivity : ComponentActivity() {
         btnRecord.setOnClickListener {
             if (encoding) return@setOnClickListener
             if (mode == Mode.VORTEX) {
-                if (recording) stopVortexRecording() else startVortexRecording()
+                if (recording) cancelVortexRecording() else startVortexRecording()
             } else {
                 if (recording) stopRecording() else startRecording()
             }
@@ -355,7 +461,20 @@ class MainActivity : ComponentActivity() {
                     val moved = abs(event.x - touchDownX) + abs(event.y - touchDownY)
                     val heldMs = System.currentTimeMillis() - touchDownMs
                     if (!pinchHappened && moved < dp(24) && heldMs < 350) {
-                        focusAt(event.x, event.y)
+                        if (mode == Mode.VORTEX) {
+                            // Preview da phong/xoay: doi diem cham ve toa do
+                            // PreviewView chua bien doi de lay net dung cho.
+                            val cx = previewView.width / 2f
+                            val cy = previewView.height / 2f
+                            val dx = (event.x - cx) / vortexPreviewScale
+                            val dy = (event.y - cy) / vortexPreviewScale
+                            val rad = Math.toRadians((-vortexPreviewAngleDeg).toDouble())
+                            val c = kotlin.math.cos(rad).toFloat()
+                            val sn = kotlin.math.sin(rad).toFloat()
+                            focusAt(cx + c * dx - sn * dy, cy + sn * dx + c * dy)
+                        } else {
+                            focusAt(event.x, event.y)
+                        }
                     }
                 }
             }
@@ -432,6 +551,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         cancelZoomAnimation()
+        Choreographer.getInstance().removeFrameCallback(vortexPreviewFrameCallback)
         handler.removeCallbacksAndMessages(null)
         releaseWakeLock()
         super.onDestroy()
@@ -495,8 +615,8 @@ class MainActivity : ComponentActivity() {
     ) {
         val preview = Preview.Builder().apply {
             if (mode == Mode.VORTEX) {
-                // Quay Xoay: preview full khung 4:3 de overlay khung crop
-                // ngang khop hinh that; FIT_CENTER letterbox khong cat hinh
+                // Quay Xoay: nguon full khung 4:3; preview FIT_CENTER roi
+                // bien doi phong/xoay de hien dung khung crop doc 9:16.
                 setResolutionSelector(
                     ResolutionSelector.Builder()
                         .setAspectRatioStrategy(
@@ -540,8 +660,8 @@ class MainActivity : ComponentActivity() {
                 listOf(Quality.FHD, Quality.HD)
             }
             // Quay FULL khung 4:3 (khung dung khi cam doc) de crop khung
-            // ngang xoay ben trong, luon du hinh khong meo. Pill 1080p/4K
-            // o che do nay la chat luong khung nguon.
+            // doc 9:16 xoay ben trong, luon du hinh khong meo. Pill
+            // 1080p/4K o che do nay la chat luong khung nguon.
             val recorder = Recorder.Builder()
                 .setQualitySelector(QualitySelector.fromOrderedList(qualities))
                 .setAspectRatio(AspectRatio.RATIO_4_3)
@@ -608,11 +728,12 @@ class MainActivity : ComponentActivity() {
             if (resInfo != null) {
                 val res = resInfo.resolution
                 val rot = resInfo.rotationDegrees
-                vortexOverlay.displayAspect = if (rot == 90 || rot == 270) {
+                previewDisplayAspect = if (rot == 90 || rot == 270) {
                     res.height.toFloat() / res.width.toFloat()
                 } else {
                     res.width.toFloat() / res.height.toFloat()
                 }
+                if (mode == Mode.VORTEX && !recording) showVortexPreviewStatic()
             }
         } catch (_: Exception) {
         }
@@ -1010,13 +1131,16 @@ class MainActivity : ComponentActivity() {
 
     private fun updateStats() {
         if (mode == Mode.VORTEX) {
-            val elapsedSec = (System.currentTimeMillis() - recordStartMs) / 1000
-            val elapsed = String.format(
-                Locale.US, "%02d:%02d", elapsedSec / 60, elapsedSec % 60
-            )
+            val elapsedSec = (System.currentTimeMillis() - recordStartMs) / 1000f
+            val progress = (elapsedSec / vortexDurationSec).coerceIn(0f, 1f)
+            val remainSec = max(0f, vortexDurationSec - elapsedSec)
             val dirText = if (vortexDirection > 0) "↻" else "↺"
-            statsText.text = "● $elapsed · xoáy tròn $dirText" +
-                " · ${vortexSpeed.toInt()}°/giây"
+            statsText.text = String.format(
+                Locale.US,
+                "● %.1f/%.0fs · còn %.1fs · %d%% · xoáy %s",
+                min(elapsedSec, vortexDurationSec), vortexDurationSec,
+                remainSec, (progress * 100).toInt(), dirText
+            )
             return
         }
         val elapsedSec = (System.currentTimeMillis() - recordStartMs) / 1000
@@ -1044,7 +1168,7 @@ class MainActivity : ComponentActivity() {
     // ---------- Che do Quay Xoay ----------
 
     private fun readyHint(): String = if (mode == Mode.VORTEX) {
-        "Để máy yên, bấm quay · bấm quay khung ngang mới bắt đầu xoay"
+        "Để máy yên, bấm quay để xoay đúng 1 vòng 360°"
     } else {
         "Bấm để quay · chạm màn hình để lấy nét"
     }
@@ -1053,18 +1177,18 @@ class MainActivity : ComponentActivity() {
         if (recording || encoding || mode == newMode) return
         mode = newMode
         if (mode == Mode.VORTEX) {
-            // Hien full khung 4:3 letterbox, khung crop ngang xoay tren do
             previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
-            showVortexOverlayStatic()
+            showVortexPreviewStatic()
         } else {
-            stopVortexOverlay()
+            Choreographer.getInstance().removeFrameCallback(vortexPreviewFrameCallback)
+            resetPreviewTransform()
             previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
         }
         buildModeRow()
         vortexOptions.visibility = if (mode == Mode.VORTEX) View.VISIBLE else View.GONE
         titleText.text = if (mode == Mode.VORTEX) "QUAY XOÁY" else "TIMELAPSE"
         subtitleText.text = if (mode == Mode.VORTEX) {
-            "Khung hình tự xoay, máy để yên"
+            "Xoay đúng 1 vòng 360°, máy để yên"
         } else {
             "Tự giãn khung hình kiểu iPhone"
         }
@@ -1094,6 +1218,9 @@ class MainActivity : ComponentActivity() {
         }
         val rawFile = File(cacheDir, "vortex_raw.mp4").apply { delete() }
         vortexRawFile = rawFile
+        // Chot huong xuat theo huong cam may ngay luc bam quay
+        vortexOutputLandscape = previewView.width > previewView.height
+        previewView.display?.let { capture.targetRotation = it.rotation }
         val hasAudio = ContextCompat.checkSelfPermission(
             this, Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
@@ -1103,16 +1230,23 @@ class MainActivity : ComponentActivity() {
             )
             if (hasAudio) pending.withAudioEnabled()
             recording = true
+            vortexCancelled = false
+            vortexAutoStopping = false
             recordStartMs = System.currentTimeMillis()
-            // Khung crop dung yen o 0 do truoc khi quay; bam quay moi bat
-            // dau xoay tu 0, video xuat ra khop preview
-            startVortexOverlayAnimation()
+            // Idle dung thang o 0 do; bam quay moi xoay dung mot vong
+            // 360 do ease-in-out roi tu dung, dau cuoi deu dung thang.
+            startVortexPreviewAnimation()
+            handler.removeCallbacks(vortexAutoStopRunnable)
+            handler.postDelayed(
+                vortexAutoStopRunnable,
+                (vortexDurationSec * 1000).toLong()
+            )
             cancelZoomAnimation()
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             acquireWakeLock()
             updateRecordButton()
             setControlsEnabled(false)
-            hintText.text = "Đang quay xoáy · để máy yên · bấm nút đỏ để dừng"
+            hintText.text = "Đang xoáy 1 vòng · để máy yên · bấm nút đỏ để huỷ"
             activeRecording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
                 if (event is VideoRecordEvent.Finalize) {
                     onVortexFinalize(event, rawFile)
@@ -1121,13 +1255,18 @@ class MainActivity : ComponentActivity() {
             handler.post(statsRunnable)
         } catch (e: Exception) {
             recording = false
-            showVortexOverlayStatic()
+            handler.removeCallbacks(vortexAutoStopRunnable)
+            showVortexPreviewStatic()
             showCameraError("quay xoáy", e)
         }
     }
 
-    private fun stopVortexRecording() {
-        returnVortexOverlayToZero()
+    /** Tu dung sau dung mot vong; khong dung giua chung de tranh khung nghieng. */
+    private fun stopVortexRecording(autoStop: Boolean) {
+        if (!recording) return
+        vortexAutoStopping = autoStop
+        handler.removeCallbacks(vortexAutoStopRunnable)
+        if (autoStop) stopVortexPreviewAnimation() else returnVortexPreviewToUpright()
         hintText.text = "Đang dừng quay..."
         try {
             activeRecording?.stop()
@@ -1136,13 +1275,32 @@ class MainActivity : ComponentActivity() {
         activeRecording = null
     }
 
+    /** Bam nut do giua vong = huy va bo ban quay, khong xuat khung nghieng do dang. */
+    private fun cancelVortexRecording() {
+        if (!recording) return
+        vortexCancelled = true
+        stopVortexRecording(autoStop = false)
+    }
+
     private fun onVortexFinalize(event: VideoRecordEvent.Finalize, rawFile: File) {
         recording = false
         handler.removeCallbacks(statsRunnable)
+        handler.removeCallbacks(vortexAutoStopRunnable)
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         releaseWakeLock()
         updateRecordButton()
         setControlsEnabled(true)
+        if (!vortexCancelled) stopVortexPreviewAnimation()
+        if (vortexCancelled) {
+            vortexCancelled = false
+            vortexAutoStopping = false
+            rawFile.delete()
+            statsText.text = "Sẵn sàng"
+            hintText.text = readyHint()
+            Toast.makeText(this, "Đã huỷ", Toast.LENGTH_SHORT).show()
+            return
+        }
+        vortexAutoStopping = false
         if (event.hasError() || !rawFile.exists() || rawFile.length() == 0L) {
             statsText.text = "Sẵn sàng"
             hintText.text = readyHint()
@@ -1164,11 +1322,12 @@ class MainActivity : ComponentActivity() {
         encodeText.text = "0%"
         statsText.text = "Đang xử lý xoáy..."
         val direction = vortexDirection
-        val speed = vortexSpeed
+        val durationSec = vortexDurationSec
+        val outputLandscape = vortexOutputLandscape
         Thread {
             val outTemp = File(cacheDir, "vortex_temp.mp4").apply { delete() }
             val transcoder = VortexTranscoder(
-                rawFile, outTemp, direction, speed
+                rawFile, outTemp, direction, durationSec, outputLandscape
             )
             val result = transcoder.transcode { percent ->
                 runOnUiThread {
@@ -1242,17 +1401,18 @@ class MainActivity : ComponentActivity() {
                 if (recording || encoding) return@setOnClickListener
                 vortexDirection = dir
                 buildVortexRows()
-                if (mode == Mode.VORTEX) showVortexOverlayStatic()
+                if (mode == Mode.VORTEX) showVortexPreviewStatic()
             }
             vortexSpeedRow.addView(pill)
         }
-        listOf(15f to "Chậm", 30f to "Vừa", 60f to "Nhanh").forEach { (speed, label) ->
-            val pill = makePill(label, vortexSpeed == speed, small = true)
+        // Mot vong 360 do: Cham 14s, Vua 10s, Nhanh 6s.
+        listOf(14f to "Chậm", 10f to "Vừa", 6f to "Nhanh").forEach { (duration, label) ->
+            val pill = makePill(label, vortexDurationSec == duration, small = true)
             pill.setOnClickListener {
                 if (recording || encoding) return@setOnClickListener
-                vortexSpeed = speed
+                vortexDurationSec = duration
                 buildVortexRows()
-                if (mode == Mode.VORTEX) showVortexOverlayStatic()
+                if (mode == Mode.VORTEX) showVortexPreviewStatic()
             }
             vortexSpeedRow.addView(pill)
         }

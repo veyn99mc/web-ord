@@ -25,15 +25,55 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Quay Xoay (Vortex Shot) v1.6, lam giong app doi thu: nguon quay FULL khung
- * 4:3 (khung dung khi cam doc), xuat video NGANG 16:9 bang cach crop mot cua
- * so 16:9 xoay dan ben trong khung nguon. Cua so crop la khung 16:9 lon nhat
- * ma duong cheo van nam trong canh ngan khung nguon
- * (cropW = min(W,H)/sqrt(1+(9/16)^2)) nen xoay o goc nao cung du hinh,
- * khong lo goc den, khong phong to gay meo. Output cap 1920x1080.
+ * Chuyen dong Quay Xoay dung chung cho preview va transcode.
  *
- * Goc xoay lien tuc mot chieu: angle(t) = direction * speed * t (mod 360),
- * bat dau tu 0 luc bam quay, khop preview.
+ * Quy uoc dau: goc duong = NOI DUNG canh xoay theo chieu kim dong ho.
+ * - Preview: Android View.rotation duong la theo chieu kim dong ho, xoay
+ *   anh nguon theo +angle thi cua so crop doc (dang xoay nguoc trong nguon)
+ *   ve dung thang va noi dung ben trong xoay +angle.
+ * - Transcode: shader lay mau cua so crop xoay nguoc trong khung nguon
+ *   (q = R(angle) * p trong toa do y huong len), cho noi dung xoay +angle.
+ * Hai duong dung cung ham nay nen chieu/pha goc khop nhau.
+ *
+ * Kiem chung dau bang diem tren-giua khung, goc duong nho (pill ↻):
+ * - Preview: View.rotation = +goc (Android xoay theo chieu kim dong ho).
+ *   Diem tren-giua (0,-r) -> (r.sin, -r.cos): lech sang PHAI = xoay theo
+ *   chieu kim dong ho. Dung ↻.
+ * - Transcode: shader lay mau q = R(+goc) * p trong toa do GL y huong len.
+ *   Lay mau xoay +goc thi hinh hien thi xoay nguoc lai trong he y-len,
+ *   nhung man hinh y huong xuong lat nguoc them lan nua thanh theo chieu
+ *   kim dong ho. Cu the: vat o tren-giua khung nguon q=(0,+hh) xuat hien
+ *   o p = R(-goc) * q = (sin*hh, cos*hh) toa do GL, tuc tren-giua lech
+ *   sang PHAI tren man hinh. Dung ↻, khop preview.
+ * Pill ↺ la direction = -1, moi dau dao nguoc, ca hai duong cung nguoc
+ * chieu kim dong ho.
+ *
+ * Mot lan quay = dung mot vong 360 do, smootherstep (6p^5-15p^4+10p^3)
+ * de bat dau va ket thuc that mem, dau cuoi deu dung thang.
+ */
+object VortexMotion {
+    fun angleAt(elapsedSec: Float, durationSec: Float, direction: Int): Float {
+        if (durationSec <= 0f) return 0f
+        return angleForProgress(elapsedSec / durationSec, direction)
+    }
+
+    fun angleForProgress(progress: Float, direction: Int): Float {
+        val p = progress.coerceIn(0f, 1f)
+        val eased = p * p * p * (p * (p * 6f - 15f) + 10f)
+        return direction * 360f * eased
+    }
+}
+
+/**
+ * Quay Xoay (Vortex Shot) v1.8 kieu vivo X500 Pro Max: nguon quay FULL
+ * khung 4:3, xuat video DOC 9:16 bang cach crop mot cua so 9:16 xoay
+ * dung mot vong 360 do ben trong khung nguon. Cua so crop la khung 9:16
+ * lon nhat ma duong cheo van nam trong canh ngan khung nguon
+ * (cropW = min(W,H)/sqrt(1+(16/9)^2)) nen xoay o goc nao cung du hinh,
+ * khong lo goc den, khong phong to gay meo. Output cap 1080x1920.
+ *
+ * Goc tung khung tinh tu timestamp khung / duration file, cung
+ * VortexMotion.smootherstep voi preview, khong luong tu hoa goc.
  * Remux kem track tieng AAC goc (copy nguyen, khong encode lai tieng).
  */
 class VortexTranscoder(
@@ -41,7 +81,9 @@ class VortexTranscoder(
     private val outputFile: File,
     /** +1 = xoay theo chieu kim dong ho, -1 = nguoc chieu */
     private val direction: Int,
-    private val speedDegPerSec: Float
+    private val durationSec: Float,
+    /** true = xuat ngang 16:9 (cam may ngang), false = doc 9:16 */
+    private val outputLandscape: Boolean
 ) {
 
     /** Tra ve true neu xuat thanh cong. [hasAudio] bao co copy duoc tieng khong. */
@@ -119,9 +161,20 @@ class VortexTranscoder(
         }
     }
 
-    /** Goc xoay (do, duong = theo chieu kim dong ho) tai thoi diem [seconds]. */
-    private fun angleAt(seconds: Float): Float {
-        return direction * ((speedDegPerSec * seconds) % 360f)
+    /**
+     * Goc xoay tai timestamp [ptsUs], chuan hoa theo duration thuc cua file
+     * de khung dau o 0 do va khung cuoi ve dung 360 do (dung thang), ke ca
+     * khi Recorder khoi dong tre hon luc bam nut mot chut.
+     */
+    private fun angleAt(ptsUs: Long, durationUs: Long): Float {
+        val progress = if (durationUs > 0) {
+            ptsUs.toFloat() / durationUs.toFloat()
+        } else if (durationSec > 0f) {
+            (ptsUs / 1_000_000f) / durationSec
+        } else {
+            0f
+        }
+        return VortexMotion.angleForProgress(progress, direction)
     }
 
     private fun transcodeVideo(
@@ -129,14 +182,18 @@ class VortexTranscoder(
         info: VideoInfo,
         onProgress: (percent: Int) -> Unit
     ): Boolean {
-        // Cua so crop ngang 16:9 lon nhat xoay duoc moi goc trong khung
-        // nguon hien thi (display): duong cheo cua so = canh ngan khung nguon.
+        // Cua so crop lon nhat xoay duoc moi goc trong khung nguon hien thi
+        // (display): duong cheo cua so = canh ngan khung nguon. Ti le theo
+        // huong cam may luc bam quay: doc 9:16, ngang 16:9. Tam xoay la
+        // dung tam khung (cropHalf/displayHalf deu quanh tam).
         val dispW = info.displayWidth.toFloat()
         val dispH = info.displayHeight.toFloat()
-        val cropW = minOf(dispW, dispH) / sqrt(1f + (9f / 16f) * (9f / 16f))
-        var outW = minOf(1920f, cropW).toInt()
+        val cropAspect = if (outputLandscape) 16f / 9f else 9f / 16f
+        val cropW = minOf(dispW, dispH) /
+            sqrt(1f + (1f / cropAspect) * (1f / cropAspect))
+        var outW = minOf(if (outputLandscape) 1920f else 1080f, cropW).toInt()
         outW = max(2, outW / 2 * 2)
-        var outH = (outW * 9f / 16f).toInt()
+        var outH = (outW / cropAspect).toInt()
         outH = max(2, outH / 2 * 2)
         // Kich thuoc cua so crop tren khung nguon (pixel), ti le khop dung
         // ti le output sau lam tron chan de khong meo du 0.1%
@@ -273,7 +330,7 @@ class VortexTranscoder(
                             frameSync.await()
                             surfaceTexture.updateTexImage()
                             val ptsUs = bufferInfo.presentationTimeUs
-                            val angle = angleAt(ptsUs / 1_000_000f)
+                            val angle = angleAt(ptsUs, info.durationUs)
                             renderer.draw(
                                 surfaceTexture,
                                 angle,
