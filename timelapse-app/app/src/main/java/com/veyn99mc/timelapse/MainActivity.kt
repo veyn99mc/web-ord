@@ -63,9 +63,11 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
 
@@ -154,6 +156,95 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Preview Quay Xoay: xoay + phong to PreviewView theo dung ham goc cua
+    // VortexTranscoder de thay hieu ung truc tiep luc quay. Chi PreviewView
+    // xoay, UI (nut, pill) la view anh em nen dung yen; nen den + clip cua
+    // FrameLayout cha cat phan tran.
+    private var vortexPreviewResetAnimator: ValueAnimator? = null
+    private val vortexPreviewRunnable = object : Runnable {
+        override fun run() {
+            if (mode != Mode.VORTEX || !recording) return
+            val elapsedSec = (System.currentTimeMillis() - recordStartMs) / 1000f
+            applyVortexPreviewTransform(vortexAngleAt(elapsedSec))
+            handler.postDelayed(this, 16)
+        }
+    }
+
+    /** Goc xoay tai thoi diem [seconds], giong het VortexTranscoder.angleAt. */
+    private fun vortexAngleAt(seconds: Float): Float {
+        if (vortexAngle <= 0f) return 0f
+        val travelled = vortexSpeed * seconds
+        val cycle = 2f * vortexAngle
+        val phase = travelled % cycle
+        val magnitude = if (phase <= vortexAngle) phase else cycle - phase
+        return vortexDirection * magnitude
+    }
+
+    /** Scale cover toi thieu, cung cong thuc da sua trong VortexTranscoder. */
+    private fun vortexCoverScale(angleDeg: Float, aspect: Float): Float {
+        if (aspect <= 0f) return 1f
+        val rad = Math.toRadians(abs(angleDeg).toDouble())
+        val c = cos(rad).toFloat()
+        val s = sin(rad).toFloat()
+        return max(c + s / aspect, aspect * s + c).coerceAtLeast(1f)
+    }
+
+    private fun applyVortexPreviewTransform(angleDeg: Float) {
+        val w = previewView.width
+        val h = previewView.height
+        if (w <= 0 || h <= 0) return
+        // View.rotation duong = theo chieu kim dong ho, khop dau goc cua
+        // transcoder (direction +1 = theo chieu kim dong ho).
+        previewView.rotation = angleDeg
+        val scale = vortexCoverScale(angleDeg, w.toFloat() / h.toFloat())
+        previewView.scaleX = scale
+        previewView.scaleY = scale
+    }
+
+    private fun startVortexPreview() {
+        vortexPreviewResetAnimator?.cancel()
+        vortexPreviewResetAnimator = null
+        handler.removeCallbacks(vortexPreviewRunnable)
+        applyVortexPreviewTransform(0f)
+        handler.post(vortexPreviewRunnable)
+    }
+
+    /** Dung preview xoay, dua khung ve thang mem trong ~300ms. */
+    private fun stopVortexPreview() {
+        handler.removeCallbacks(vortexPreviewRunnable)
+        val fromRotation = previewView.rotation
+        val fromScale = previewView.scaleX
+        if (abs(fromRotation) < 0.01f && abs(fromScale - 1f) < 0.001f) {
+            resetVortexPreview()
+            return
+        }
+        // Xoay tiep toi boi so 360 gan nhat de khong quay nguoc ca vong dai
+        val targetRotation = Math.round(fromRotation / 360f) * 360f
+        vortexPreviewResetAnimator?.cancel()
+        vortexPreviewResetAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 300
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener { anim ->
+                val t = anim.animatedValue as Float
+                previewView.rotation = fromRotation + (targetRotation - fromRotation) * t
+                val s = fromScale + (1f - fromScale) * t
+                previewView.scaleX = s
+                previewView.scaleY = s
+                if (t >= 1f) resetVortexPreview()
+            }
+            start()
+        }
+    }
+
+    private fun resetVortexPreview() {
+        handler.removeCallbacks(vortexPreviewRunnable)
+        vortexPreviewResetAnimator?.cancel()
+        vortexPreviewResetAnimator = null
+        previewView.rotation = 0f
+        previewView.scaleX = 1f
+        previewView.scaleY = 1f
+    }
+
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) {
@@ -204,6 +295,10 @@ class MainActivity : ComponentActivity() {
         vortexSpeedRow = findViewById(R.id.vortexSpeedRow)
 
         previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
+        // COMPATIBLE dung TextureView: view transform (rotation/scale) cua
+        // preview Quay Xoay moi render dung; SurfaceView (PERFORMANCE) co the
+        // bo qua transform tren mot so may.
+        previewView.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
 
         setupRecordButton()
         buildResolutionRow()
@@ -291,7 +386,12 @@ class MainActivity : ComponentActivity() {
                 MotionEvent.ACTION_UP -> {
                     val moved = abs(event.x - touchDownX) + abs(event.y - touchDownY)
                     val heldMs = System.currentTimeMillis() - touchDownMs
-                    if (!pinchHappened && moved < dp(24) && heldMs < 350) {
+                    // Dang quay xoay preview bi xoay nen toa do cham khong con
+                    // khop diem lay net tren cam bien: tam tat cham lay net
+                    val vortexPreviewActive = mode == Mode.VORTEX && recording
+                    if (!pinchHappened && !vortexPreviewActive &&
+                        moved < dp(24) && heldMs < 350
+                    ) {
                         focusAt(event.x, event.y)
                     }
                 }
@@ -491,12 +591,8 @@ class MainActivity : ComponentActivity() {
             }
         } catch (e: Exception) {
             if (targetCameraId != null) {
-                // Mo thang ong vat ly that bai: roi ve camera logical + zoom so
-                Toast.makeText(
-                    this,
-                    "Không mở thẳng được ống kính này, đang dùng zoom số",
-                    Toast.LENGTH_LONG
-                ).show()
+                // Mo thang ong vat ly that bai: am tham roi ve camera
+                // logical + zoom so (khong thong bao, theo yeu cau nguoi dung)
                 val stop = lensStops.getOrNull(selectedLens)
                 bindCameraInternal(provider, null, stop?.ratio ?: 1f)
             } else {
@@ -631,109 +727,47 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun applyLens(index: Int, animate: Boolean = true) {
+    /**
+     * Bam pill ong kinh: chuyen thang ngay lap tuc, khong hieu ung zoom dan
+     * va khong thong bao du phong (yeu cau nguoi dung tu v1.5). Thu bind
+     * thang ID vat ly cua ong; khong duoc thi am tham dung camera logical
+     * + zoom so dung ti le cua ong do.
+     */
+    private fun applyLens(index: Int) {
         if (index !in lensStops.indices) return
         selectedLens = index
         buildLensRow()
         val stop = lensStops[index]
         val provider = cameraProvider
         val targetId = stop.cameraId?.takeIf { it in availableCameraIds }
+        cancelZoomAnimation()
 
         if (provider != null && targetId != null && targetId != boundCameraId) {
-            // Chuyen ong vat ly that: phong to dan tren ong hien tai toi gan
-            // khung hinh dich (neu zoom so voi duoc) roi moi bind thang sang
-            // ong dich o zoom 1.0, do nhay hinh hon bind ngay lap tuc.
-            val relative = stop.ratio / boundLensRatio
-            if (animate && !recording && !encoding &&
-                relative > currentZoom * 1.05f && relative <= maxZoom
-            ) {
-                animateZoomTo(relative) {
-                    if (!recording && !encoding) bindCamera(provider, targetId, 1f)
-                }
-            } else {
-                cancelZoomAnimation()
-                bindCamera(provider, targetId, 1f)
-            }
+            // Mo thang ong vat ly ngay, zoom 1.0 = khung goc cua ong
+            bindCamera(provider, targetId, 1f)
             return
         }
 
         if (targetId != null && targetId == boundCameraId) {
-            // Dang o dung ong nay: dua zoom ve 1.0 (khung goc cua ong)
-            if (animate && !recording && !encoding) {
-                animateZoomTo(1f)
-            } else {
-                cancelZoomAnimation()
-                currentZoom = 1f
-                try {
-                    camera?.cameraControl?.setZoomRatio(1f)
-                } catch (_: Exception) {
-                }
+            // Dang o dung ong nay: dua zoom ve 1.0 ngay lap tuc
+            currentZoom = 1f
+            try {
+                camera?.cameraControl?.setZoomRatio(1f)
+            } catch (_: Exception) {
             }
             return
         }
 
-        // Du phong: camera logical + zoom so (may khong cho mo thang ong)
-        if (abs(stop.ratio - 1f) > 0.15f) {
-            Toast.makeText(
-                this,
-                "Máy không cho app ngoài mở thẳng ống này, đang dùng zoom số",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
+        // Du phong am tham: camera logical + zoom so dung ti le ong
         if (provider != null && boundCameraId != null) {
-            cancelZoomAnimation()
             bindCamera(provider, null, stop.ratio)
-        } else if (animate && !recording && !encoding) {
-            animateZoomTo(stop.ratio.coerceIn(minZoom, maxZoom))
         } else {
-            cancelZoomAnimation()
             currentZoom = stop.ratio
             try {
                 camera?.cameraControl?.setZoomRatio(stop.ratio)
             } catch (_: Exception) {
             }
         }
-    }
-
-    /**
-     * Zoom tu tu theo thang log (cam giac deu nhu keo zoom tay) trong ~500ms.
-     * HAL van tu chuyen ong kinh vat ly khi qua nguong, nhung ty le thay doi
-     * dan dan nen khong con nhay bup nhu truoc.
-     */
-    private fun animateZoomTo(target: Float, onEnd: (() -> Unit)? = null) {
-        cancelZoomAnimation()
-        val start = currentZoom.coerceIn(minZoom, maxZoom)
-        if (abs(ln(target / start)) < 0.01f) {
-            currentZoom = target
-            try {
-                camera?.cameraControl?.setZoomRatio(target)
-            } catch (_: Exception) {
-            }
-            onEnd?.invoke()
-            return
-        }
-        val animatorRef = arrayOfNulls<ValueAnimator>(1)
-        val animator = ValueAnimator.ofFloat(ln(start), ln(target)).apply {
-            duration = 500
-            interpolator = AccelerateDecelerateInterpolator()
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: android.animation.Animator) {
-                    if (zoomAnimator === animatorRef[0]) onEnd?.invoke()
-                }
-            })
-            addUpdateListener { anim ->
-                val ratio = exp(anim.animatedValue as Float)
-                    .coerceIn(minZoom, maxZoom)
-                currentZoom = ratio
-                try {
-                    camera?.cameraControl?.setZoomRatio(ratio)
-                } catch (_: Exception) {
-                }
-            }
-        }
-        animatorRef[0] = animator
-        zoomAnimator = animator
-        animator.start()
     }
 
     private fun cancelZoomAnimation() {
@@ -1020,6 +1054,7 @@ class MainActivity : ComponentActivity() {
 
     private fun switchMode(newMode: Mode) {
         if (recording || encoding || mode == newMode) return
+        resetVortexPreview()
         mode = newMode
         buildModeRow()
         vortexOptions.visibility = if (mode == Mode.VORTEX) View.VISIBLE else View.GONE
@@ -1077,13 +1112,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
             handler.post(statsRunnable)
+            // Xoay preview truc tiep dong bo voi goc se xu ly hau ky
+            startVortexPreview()
         } catch (e: Exception) {
             recording = false
+            resetVortexPreview()
             showCameraError("quay xoáy", e)
         }
     }
 
     private fun stopVortexRecording() {
+        stopVortexPreview()
         hintText.text = "Đang dừng quay..."
         try {
             activeRecording?.stop()
@@ -1094,6 +1133,7 @@ class MainActivity : ComponentActivity() {
 
     private fun onVortexFinalize(event: VideoRecordEvent.Finalize, rawFile: File) {
         recording = false
+        stopVortexPreview()
         handler.removeCallbacks(statsRunnable)
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         releaseWakeLock()

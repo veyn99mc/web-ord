@@ -139,7 +139,14 @@ class VortexTranscoder(
         val rad = Math.toRadians(abs(angleDeg).toDouble())
         val c = cos(rad).toFloat()
         val s = sin(rad).toFloat()
-        return max(c + s / aspect, abs(-aspect * s + c)).coerceAtLeast(1f)
+        // Goc khung xuat p=(±aspect,±1), q = R(angle)*p/scale phai nam trong
+        // khung nguon |q.x|<=aspect, |q.y|<=1:
+        //   scale >= c + s/aspect   (tu |q.x|)
+        //   scale >= aspect*s + c   (tu |q.y|)
+        // Ban 1.4 viet nham so hang thu hai thanh |c - aspect*s| nen o khung
+        // ngang 16:9 scale bi thieu nang (45 do: 1.10 thay vi 1.96), UV vuot
+        // khoi [0,1] va CLAMP_TO_EDGE keo lech pixel o mep thanh vet meo khung.
+        return max(c + s / aspect, aspect * s + c).coerceAtLeast(1f)
     }
 
     private fun transcodeVideo(
