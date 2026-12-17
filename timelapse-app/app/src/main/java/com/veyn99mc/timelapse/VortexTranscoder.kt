@@ -87,7 +87,13 @@ class VortexTranscoder(
     private val direction: Int,
     private val durationSec: Float,
     /** true = xuat ngang 16:9 (cam may ngang), false = doc 9:16 */
-    private val outputLandscape: Boolean
+    private val outputLandscape: Boolean,
+    /**
+     * true = nguoi dung dung giua vong: goc tinh theo tien trinh vong du
+     * kien [durationSec] roi cat file tai diem dung, khong keo gian thanh
+     * tron mot vong. false = quay tron vong, chuan hoa theo duration file.
+     */
+    private val partialLoop: Boolean = false
 ) {
 
     /** Tra ve true neu xuat thanh cong. [hasAudio] bao co copy duoc tieng khong. */
@@ -172,7 +178,9 @@ class VortexTranscoder(
      * khi Recorder khoi dong tre hon luc bam nut mot chut.
      */
     private fun angleAt(ptsUs: Long, durationUs: Long): Float {
-        val progress = if (durationUs > 0) {
+        val progress = if (partialLoop && durationSec > 0f) {
+            (ptsUs / 1_000_000f) / durationSec
+        } else if (durationUs > 0) {
             ptsUs.toFloat() / durationUs.toFloat()
         } else if (durationSec > 0f) {
             (ptsUs / 1_000_000f) / durationSec

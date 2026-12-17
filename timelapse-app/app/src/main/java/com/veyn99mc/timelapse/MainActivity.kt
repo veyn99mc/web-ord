@@ -110,7 +110,8 @@ class MainActivity : ComponentActivity() {
     // Tuy chon Quay Xoay: mot lan bam = dung mot vong 360 do.
     private var vortexDirection = 1 // +1 theo chieu kim dong ho, -1 nguoc lai
     private var vortexDurationSec = 10f // thoi gian cua mot vong
-    private var vortexCancelled = false
+    // Bam nut do giua vong = dung som va xuat video toi diem do
+    private var vortexStoppedEarly = false
     private var vortexAutoStopping = false
     private var previewDisplayAspect = 0.75f
     private var vortexPreviewAngleDeg = 0f
@@ -192,7 +193,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     private val vortexAutoStopRunnable = Runnable {
-        if (mode == Mode.VORTEX && recording && !vortexCancelled) {
+        if (mode == Mode.VORTEX && recording) {
             stopVortexRecording(autoStop = true)
         }
     }
@@ -308,7 +309,7 @@ class MainActivity : ComponentActivity() {
         if (mode == Mode.VORTEX) updateVortexPreviewTransform(0f) else resetPreviewTransform()
     }
 
-    /** Huy giua vong: khung preview xoay mem ve dung thang gan nhat. */
+    /** Dung giua vong: khung preview xoay mem ve dung thang gan nhat. */
     private fun returnVortexPreviewToUpright() {
         Choreographer.getInstance().removeFrameCallback(vortexPreviewFrameCallback)
         vortexReturnAnimator?.cancel()
@@ -393,7 +394,7 @@ class MainActivity : ComponentActivity() {
         btnRecord.setOnClickListener {
             if (encoding) return@setOnClickListener
             if (mode == Mode.VORTEX) {
-                if (recording) cancelVortexRecording() else startVortexRecording()
+                if (recording) stopVortexRecording(autoStop = false) else startVortexRecording()
             } else {
                 if (recording) stopRecording() else startRecording()
             }
@@ -1276,7 +1277,7 @@ class MainActivity : ComponentActivity() {
             )
             if (hasAudio) pending.withAudioEnabled()
             recording = true
-            vortexCancelled = false
+            vortexStoppedEarly = false
             vortexAutoStopping = false
             recordStartMs = System.currentTimeMillis()
             // Idle dung thang o 0 do; bam quay moi xoay dung mot vong
@@ -1292,7 +1293,7 @@ class MainActivity : ComponentActivity() {
             acquireWakeLock()
             updateRecordButton()
             setControlsEnabled(false)
-            hintText.text = "Đang xoáy 1 vòng · để máy yên · bấm nút đỏ để huỷ"
+            hintText.text = "Đang xoáy 1 vòng · để máy yên · bấm nút đỏ để dừng và xuất video"
             activeRecording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
                 if (event is VideoRecordEvent.Finalize) {
                     onVortexFinalize(event, rawFile)
@@ -1307,10 +1308,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Tu dung sau dung mot vong; khong dung giua chung de tranh khung nghieng. */
+    /**
+     * Dung quay xoay: tu dung sau dung mot vong (autoStop), hoac nguoi dung
+     * bam nut do giua vong thi dung ngay va xuat video toi diem do (goc
+     * xoay giu nguyen theo tien trinh vong du kien, chi file ngan hon).
+     */
     private fun stopVortexRecording(autoStop: Boolean) {
         if (!recording) return
         vortexAutoStopping = autoStop
+        vortexStoppedEarly = !autoStop
         handler.removeCallbacks(vortexAutoStopRunnable)
         if (autoStop) stopVortexPreviewAnimation() else returnVortexPreviewToUpright()
         hintText.text = "Đang dừng quay..."
@@ -1321,13 +1327,6 @@ class MainActivity : ComponentActivity() {
         activeRecording = null
     }
 
-    /** Bam nut do giua vong = huy va bo ban quay, khong xuat khung nghieng do dang. */
-    private fun cancelVortexRecording() {
-        if (!recording) return
-        vortexCancelled = true
-        stopVortexRecording(autoStop = false)
-    }
-
     private fun onVortexFinalize(event: VideoRecordEvent.Finalize, rawFile: File) {
         recording = false
         handler.removeCallbacks(statsRunnable)
@@ -1336,17 +1335,19 @@ class MainActivity : ComponentActivity() {
         releaseWakeLock()
         updateRecordButton()
         setControlsEnabled(true)
-        if (!vortexCancelled) stopVortexPreviewAnimation()
-        if (vortexCancelled) {
-            vortexCancelled = false
-            vortexAutoStopping = false
+        val stoppedEarly = vortexStoppedEarly
+        vortexStoppedEarly = false
+        vortexAutoStopping = false
+        // Dung som: preview dang xoay mem ve dung thang, dung cat ngang.
+        if (!stoppedEarly) stopVortexPreviewAnimation()
+        val recordedMs = System.currentTimeMillis() - recordStartMs
+        if (stoppedEarly && recordedMs < 500) {
             rawFile.delete()
             statsText.text = "Sẵn sàng"
             hintText.text = readyHint()
-            Toast.makeText(this, "Đã huỷ", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Quay quá ngắn, thử lại nhé", Toast.LENGTH_SHORT).show()
             return
         }
-        vortexAutoStopping = false
         if (event.hasError() || !rawFile.exists() || rawFile.length() == 0L) {
             statsText.text = "Sẵn sàng"
             hintText.text = readyHint()
@@ -1358,10 +1359,13 @@ class MainActivity : ComponentActivity() {
             rawFile.delete()
             return
         }
-        processVortex(rawFile)
+        if (stoppedEarly) {
+            Toast.makeText(this, "Đã dừng, đang xuất video", Toast.LENGTH_SHORT).show()
+        }
+        processVortex(rawFile, partialLoop = stoppedEarly)
     }
 
-    private fun processVortex(rawFile: File) {
+    private fun processVortex(rawFile: File, partialLoop: Boolean) {
         encoding = true
         encodingOverlay.visibility = View.VISIBLE
         encodeProgress.progress = 0
@@ -1373,7 +1377,8 @@ class MainActivity : ComponentActivity() {
         Thread {
             val outTemp = File(cacheDir, "vortex_temp.mp4").apply { delete() }
             val transcoder = VortexTranscoder(
-                rawFile, outTemp, direction, durationSec, outputLandscape
+                rawFile, outTemp, direction, durationSec, outputLandscape,
+                partialLoop = partialLoop
             )
             val result = transcoder.transcode { percent ->
                 runOnUiThread {
