@@ -182,7 +182,7 @@ class MainActivity : ComponentActivity() {
 
     // cameraId: ID camera vat ly cua ong kinh (null = khong mo thang duoc,
     // phai dung camera logical + zoom so du phong)
-    private data class LensStop(val ratio: Float, val label: String, val cameraId: String? = null)
+    private data class LensStop(val ratio: Float, val label: String, val cameraId: String? = null, val physicalId: String? = null)
     private var lensStops: List<LensStop> = listOf(LensStop(1f, "1x"))
     private var selectedLens = 0
     private var lensDetected = false
@@ -192,6 +192,8 @@ class MainActivity : ComponentActivity() {
     private var boundCameraId: String? = null
     // Ty le zoom tuong doi cua ong dang bind so voi cam chinh (1f neu logical)
     private var boundLensRatio = 1f
+    private var boundPhysicalId: String? = null
+    private var cameraDebugReport: String = ""
 
     private var use4k = false
     // Da chon pill chat luong trong che do xoay chua; chua chon thi vao
@@ -651,7 +653,7 @@ class MainActivity : ComponentActivity() {
                     }
                     val stop = lensStops.getOrNull(selectedLens)
                     val targetId = stop?.cameraId?.takeIf { it in availableCameraIds }
-                    bindCamera(provider, targetId, if (targetId == null) stop?.ratio ?: 1f else 1f)
+                    bindCamera(provider, targetId, if (targetId == null && stop?.physicalId == null) stop?.ratio ?: 1f else 1f, if (targetId == null) stop?.physicalId else null)
                 } catch (e: Exception) {
                     showCameraError("khởi tạo CameraX", e)
                 }
@@ -673,10 +675,11 @@ class MainActivity : ComponentActivity() {
     private fun bindCamera(
         provider: ProcessCameraProvider,
         targetCameraId: String?,
-        initialZoom: Float
+        initialZoom: Float,
+        physicalId: String? = null
     ) {
         try {
-            bindCameraInternal(provider, targetCameraId, initialZoom)
+            bindCameraInternal(provider, targetCameraId, initialZoom, physicalId)
         } catch (e: Exception) {
             showCameraError("gắn camera", e)
         }
@@ -686,9 +689,10 @@ class MainActivity : ComponentActivity() {
     private fun bindCameraInternal(
         provider: ProcessCameraProvider,
         targetCameraId: String?,
-        initialZoom: Float
+        initialZoom: Float,
+        physicalId: String? = null
     ) {
-        val preview = Preview.Builder().apply {
+        val previewBuilder = Preview.Builder().apply {
             if (mode == Mode.KHUNGDEP) {
                 // Khung Dep: preview 16:9 FILL_CENTER gan full man hinh,
                 // khung goi y tinh tren cung ti le nay.
@@ -717,7 +721,16 @@ class MainActivity : ComponentActivity() {
                         .build()
                 )
             }
-        }.build().also {
+        }
+        // Thu mo ong tele that qua physical stream tren camera logical
+        // (vivo khoa tele voi app ngoai; neu HAL tu choi se roi ve du phong)
+        if (physicalId != null) {
+            try {
+                Camera2Interop.Extender(previewBuilder).setPhysicalCameraId(physicalId)
+            } catch (_: Exception) {
+            }
+        }
+        val preview = previewBuilder.build().also {
             it.setSurfaceProvider(previewView.surfaceProvider)
         }
         val targetSize = if (use4k) Size(3840, 2160) else Size(1920, 1080)
@@ -732,11 +745,17 @@ class MainActivity : ComponentActivity() {
                 )
             )
             .build()
-        val capture = ImageCapture.Builder()
+        val captureBuilder = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setResolutionSelector(resolutionSelector)
             .setJpegQuality(92)
-            .build()
+        if (physicalId != null) {
+            try {
+                Camera2Interop.Extender(captureBuilder).setPhysicalCameraId(physicalId)
+            } catch (_: Exception) {
+            }
+        }
+        val capture = captureBuilder.build()
         previewView.display?.let { capture.targetRotation = it.rotation }
         imageCapture = capture
 
@@ -756,6 +775,12 @@ class MainActivity : ComponentActivity() {
                 .setAspectRatio(AspectRatio.RATIO_4_3)
                 .build()
             val builder = VideoCapture.Builder(recorder)
+            if (physicalId != null) {
+                try {
+                    Camera2Interop.Extender(builder).setPhysicalCameraId(physicalId)
+                } catch (_: Exception) {
+                }
+            }
             // 60fps tron goi theo yeu cau: yeu cau AE range co dinh
             // 60-60 neu cam bao ho tro (CONTROL_AE_AVAILABLE_TARGET_
             // FPS_RANGES co upper >= 60), khong thi 30-30. Recorder
@@ -802,7 +827,7 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread { onKhungSuggestion(suggestion) }
             }
             smartAnalyzer = analyzer
-            ImageAnalysis.Builder()
+            val analysisBuilder = ImageAnalysis.Builder()
                 .setResolutionSelector(
                     ResolutionSelector.Builder()
                         .setAspectRatioStrategy(
@@ -820,7 +845,13 @@ class MainActivity : ComponentActivity() {
                         .build()
                 )
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
+            if (physicalId != null) {
+                try {
+                    Camera2Interop.Extender(analysisBuilder).setPhysicalCameraId(physicalId)
+                } catch (_: Exception) {
+                }
+            }
+            analysisBuilder.build()
                 .also { it.setAnalyzer(analysisExecutor, analyzer) }
         } else null
 
@@ -852,11 +883,11 @@ class MainActivity : ComponentActivity() {
                     provider.bindToLifecycle(this, selector, preview, capture)
             }
         } catch (e: Exception) {
-            if (targetCameraId != null) {
-                // Mo thang ong vat ly that bai: am tham roi ve camera
-                // logical + zoom so (khong thong bao, theo yeu cau nguoi dung)
+            if (targetCameraId != null || physicalId != null) {
+                // Mo thang ong vat ly / physical stream that bai: am tham
+                // roi ve camera logical + zoom so (khong thong bao)
                 val stop = lensStops.getOrNull(selectedLens)
-                bindCameraInternal(provider, null, stop?.ratio ?: 1f)
+                bindCameraInternal(provider, null, stop?.ratio ?: 1f, null)
             } else {
                 showCameraError("gắn camera", e)
             }
@@ -864,10 +895,13 @@ class MainActivity : ComponentActivity() {
         }
 
         boundCameraId = targetCameraId
-        boundLensRatio = if (targetCameraId != null) {
-            lensStops.firstOrNull { it.cameraId == targetCameraId }?.ratio ?: 1f
-        } else {
-            1f
+        boundPhysicalId = physicalId
+        boundLensRatio = when {
+            targetCameraId != null ->
+                lensStops.firstOrNull { it.cameraId == targetCameraId }?.ratio ?: 1f
+            physicalId != null ->
+                lensStops.firstOrNull { it.physicalId == physicalId }?.ratio ?: 1f
+            else -> 1f
         }
         // Bind lai thi khoá AE/AF cũ không còn hiệu lực
         if (aeAfLocked) {
@@ -959,6 +993,34 @@ class MainActivity : ComponentActivity() {
                 } catch (_: Exception) {
                 }
             }
+            // Quet ID an: vivo co the giau ong tele khoi cameraIdList
+            // (MotionCam Pro tim thay ID an tren X300 Ultra bang cach quet).
+            // Thu ID so 0..40 chua biet, doc duoc dac tinh thi ghi nhan.
+            for (n in 0..40) {
+                val hid = n.toString()
+                if (backCams.any { it.id == hid }) continue
+                try {
+                    val hChars = manager.getCameraCharacteristics(hid)
+                    if (hChars.get(CameraCharacteristics.LENS_FACING)
+                        != CameraCharacteristics.LENS_FACING_BACK
+                    ) continue
+                    val focal = hChars.get(
+                        CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS
+                    )?.firstOrNull() ?: continue
+                    val sensor = hChars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                        ?: continue
+                    if (sensor.width <= 0f) continue
+                    backCams.add(
+                        CamInfo(hid, focal * 36f / sensor.width,
+                            hChars.physicalCameraIds.isNotEmpty())
+                    )
+                } catch (_: Exception) {
+                    // ID khong ton tai / bi khoa: bo qua
+                }
+            }
+            cameraDebugReport = buildCameraDebugReport(manager, backCams.map {
+                Triple(it.id, it.equiv, it.isLogical)
+            }, primaryPhysicalIds)
         } catch (_: Exception) {
             // roi xuong phuong an du phong ben duoi
         }
@@ -976,11 +1038,16 @@ class MainActivity : ComponentActivity() {
             for ((info, ratio) in sorted) {
                 val existing = stops.indexOfFirst { abs(it.ratio - ratio) < 0.15f }
                 val bindableId = info.id.takeIf { it in availableCameraIds }
+                val physId = if (bindableId == null && ratio > 1.4f) info.id else null
                 if (existing < 0) {
-                    stops.add(LensStop(ratio, lensLabel(ratio), bindableId))
+                    stops.add(LensStop(ratio, lensLabel(ratio), bindableId, physId))
                 } else if (stops[existing].cameraId == null && bindableId != null) {
                     // Cung moc zoom: uu tien ID bind thang duoc
-                    stops[existing] = stops[existing].copy(cameraId = bindableId)
+                    stops[existing] = stops[existing].copy(cameraId = bindableId, physicalId = null)
+                } else if (stops[existing].cameraId == null &&
+                    stops[existing].physicalId == null && physId != null
+                ) {
+                    stops[existing] = stops[existing].copy(physicalId = physId)
                 }
             }
             if (stops.size >= 2) return stops
@@ -993,6 +1060,64 @@ class MainActivity : ComponentActivity() {
         if (maxZoom >= 3.7f) stops.add(LensStop(3.7f, "3.7x"))
         else if (maxZoom > 1.5f) stops.add(LensStop(maxZoom, lensLabel(maxZoom)))
         return stops
+    }
+
+    /**
+     * Bao cao debug camera: moi ID (ke ca ID an quet duoc), tieu cu quy
+     * doi, logical/physical, CameraX co bind duoc khong. Ghi logcat tag
+     * TimelapseCam + file camera-debug.txt trong bo nho app.
+     */
+    private fun buildCameraDebugReport(
+        manager: CameraManager,
+        cams: List<Triple<String, Float, Boolean>>,
+        primaryPhysicalIds: Set<String>
+    ): String {
+        val sb = StringBuilder()
+        sb.append("CameraX bind duoc: ").append(availableCameraIds.sorted().joinToString())
+        sb.append("\nPhysical cua logical chinh: ")
+            .append(primaryPhysicalIds.sorted().joinToString())
+        sb.append("\n---\n")
+        for ((id, equiv, isLogical) in cams.sortedBy { it.second }) {
+            sb.append("ID ").append(id)
+                .append(" · ").append(String.format(Locale.US, "%.0f", equiv)).append("mm")
+                .append(if (isLogical) " · logical" else " · vat ly")
+                .append(if (id in availableCameraIds) " · CameraX OK" else " · CameraX KHONG")
+                .append(if (id in primaryPhysicalIds) " · physical chinh" else "")
+                .append("\n")
+            try {
+                val chars = manager.getCameraCharacteristics(id)
+                val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                if (caps != null && caps.contains(
+                        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA
+                    )
+                ) {
+                    sb.append("   logical-multi, physical=")
+                        .append(chars.physicalCameraIds.sorted().joinToString())
+                        .append("\n")
+                }
+            } catch (_: Exception) {
+            }
+        }
+        sb.append("---\nDang bind: cameraId=").append(boundCameraId ?: "-")
+            .append(" physicalId=").append(boundPhysicalId ?: "-")
+        val report = sb.toString()
+        try {
+            android.util.Log.i("TimelapseCam", report)
+            java.io.File(filesDir, "camera-debug.txt").writeText(report)
+        } catch (_: Exception) {
+        }
+        return report
+    }
+
+    private fun showCameraDebugDialog() {
+        val report = cameraDebugReport.ifEmpty {
+            "Chua quet xong camera. Chup man hinh nay gui lai nhe."
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Debug ống kính (chụp màn hình gửi mình)")
+            .setMessage(report)
+            .setPositiveButton("Đóng", null)
+            .show()
     }
 
     private fun lensLabel(ratio: Float): String {
@@ -1038,8 +1163,19 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        // Thu physical stream tele tren camera logical (ID an/physical)
+        if (provider != null && stop.physicalId != null) {
+            if (boundPhysicalId == stop.physicalId) {
+                currentZoom = 1f
+                try { camera?.cameraControl?.setZoomRatio(1f) } catch (_: Exception) {}
+            } else {
+                bindCamera(provider, null, 1f, stop.physicalId)
+            }
+            return
+        }
+
         // Du phong am tham: camera logical + zoom so dung ti le ong
-        if (provider != null && boundCameraId != null) {
+        if (provider != null && (boundCameraId != null || boundPhysicalId != null)) {
             bindCamera(provider, null, stop.ratio)
         } else {
             currentZoom = stop.ratio
@@ -2046,6 +2182,11 @@ class MainActivity : ComponentActivity() {
             pill.setOnClickListener {
                 if (recording || encoding) return@setOnClickListener
                 applyLens(index)
+            }
+            // Nhan giu pill ong kinh: hien debug camera ID de chup man hinh
+            pill.setOnLongClickListener {
+                showCameraDebugDialog()
+                true
             }
             lensRow.addView(pill)
         }
