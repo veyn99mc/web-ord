@@ -10,7 +10,9 @@ import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -101,6 +103,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var subtitleText: TextView
     private lateinit var modeRow: LinearLayout
     private lateinit var vortexOptions: LinearLayout
+    private lateinit var lutRow: LinearLayout
+    private var selectedLut: ColorGrade = ColorGrade.NONE
     private lateinit var vortexSpeedRow: LinearLayout
     private lateinit var smartFrameOverlay: SmartFrameOverlayView
     private lateinit var btnExitFrame: TextView
@@ -421,6 +425,8 @@ class MainActivity : ComponentActivity() {
         subtitleText = findViewById(R.id.subtitle)
         modeRow = findViewById(R.id.modeRow)
         vortexOptions = findViewById(R.id.vortexOptions)
+        lutRow = findViewById(R.id.lutRow)
+        buildLutRow()
         vortexSpeedRow = findViewById(R.id.vortexSpeedRow)
         smartFrameOverlay = findViewById(R.id.smartFrameOverlay)
         btnExitFrame = findViewById(R.id.btnExitFrame)
@@ -1362,6 +1368,8 @@ class MainActivity : ComponentActivity() {
         }
         buildModeRow()
         vortexOptions.visibility = if (mode == Mode.VORTEX) View.VISIBLE else View.GONE
+        lutRow.visibility = if (mode == Mode.KHUNGDEP) View.VISIBLE else View.GONE
+        applyPreviewGrade()
         titleText.text = when (mode) {
             Mode.VORTEX -> "QUAY XOÁY"
             Mode.KHUNGDEP -> "KHUNG ĐẸP"
@@ -1600,12 +1608,13 @@ class MainActivity : ComponentActivity() {
                     current.right + (suggestion.rect.right - current.right) * 0.35f,
                     current.bottom + (suggestion.rect.bottom - current.bottom) * 0.35f
                 )
+                khungTargetLabel = "${suggestion.ruleLabel} · ${suggestion.aspectLabel}"
                 khungLastAcceptMs = now
                 return
             }
         }
         khungTargetRect = RectF(suggestion.rect)
-        khungTargetLabel = suggestion.aspectLabel
+        khungTargetLabel = "${suggestion.ruleLabel} · ${suggestion.aspectLabel}"
         khungTargetScore = suggestion.score
         khungLastAcceptMs = now
         if (khungDisplayRect == null) khungDisplayRect = RectF(suggestion.rect)
@@ -1842,6 +1851,12 @@ class MainActivity : ComponentActivity() {
                         if (cropped !== bitmap) bitmap.recycle()
                         bitmap = cropped
                     }
+                    // Ap LUT mau da chon (Goc/Teal&Orange/Portra/Fuji)
+                    if (selectedLut != ColorGrade.NONE) {
+                        val graded = selectedLut.apply(bitmap)
+                        if (graded !== bitmap) bitmap.recycle()
+                        bitmap = graded
+                    }
                     thumb = Bitmap.createScaledBitmap(
                         bitmap,
                         max(1, bitmap.width / 8), max(1, bitmap.height / 8), true
@@ -1916,6 +1931,34 @@ class MainActivity : ComponentActivity() {
                 pill.setOnClickListener { switchMode(m) }
                 modeRow.addView(pill)
             }
+    }
+
+    /** Chip chon LUT mau o Khung Dep: Goc | Teal&Orange | Portra | Fuji. */
+    private fun buildLutRow() {
+        lutRow.removeAllViews()
+        ColorGrade.values().forEach { grade ->
+            val pill = makePill(grade.label, selectedLut == grade, small = true)
+            pill.setOnClickListener {
+                if (khungCapturing) return@setOnClickListener
+                selectedLut = grade
+                buildLutRow()
+                applyPreviewGrade()
+            }
+            lutRow.addView(pill)
+        }
+    }
+
+    /** Tint preview gan dung theo LUT (chi o Khung Dep), anh chup ap day du. */
+    private fun applyPreviewGrade() {
+        val matrix = if (mode == Mode.KHUNGDEP) selectedLut.previewMatrix() else null
+        if (matrix == null) {
+            previewView.setLayerPaint(null)
+        } else {
+            previewView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            previewView.setLayerPaint(
+                Paint().apply { colorFilter = ColorMatrixColorFilter(matrix) }
+            )
+        }
     }
 
     private fun buildVortexRows() {

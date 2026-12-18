@@ -186,6 +186,14 @@
         </LinearLayout>
 
         <LinearLayout
+            android:id="@+id/lutRow"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:orientation="horizontal"
+            android:visibility="gone" />
+
+        <LinearLayout
             android:id="@+id/lensRow"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

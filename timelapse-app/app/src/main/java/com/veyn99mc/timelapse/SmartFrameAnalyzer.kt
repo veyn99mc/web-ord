@@ -10,26 +10,36 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Phan tich khung hinh truc tiep de goi y mot khung crop "dep" kieu
- * OPPO AI framing, bang heuristic tren anh thu nho (khong ML Kit):
+ * Engine bo cuc "Khung Dep" v1.12: hoc cac quy tac chup anh kinh dien
+ * truoc khi nhoi model AI (theo yeu cau nguoi dung). Khong ML Kit,
+ * heuristic tren luoi anh thu nho ~96 cot, throttle ~5 lan/giay.
  *
- * 1. Thu nho khung YUV ve luoi ~96 cot, tinh ban do saliency tung o:
- *    - bien (edge) tu gradient luma: chi tiet/canh vat noi bat
- *    - tuong phan cuc bo: lech khoi trung binh vung xung quanh
- *    - do bao hoa mau: khoang cach chroma U/V khoi 128
- *    - trong so gan tam khung (chu the thuong o giua)
- * 2. Sinh khung ung vien (ti le 4:3, 3:4, 16:9, 9:16, 1:1; kich thuoc
- *    45-85% khung; vi tri tren luoi), cham diem tung khung:
- *    - mat do saliency ben trong (integral image, nhanh)
- *    - tam saliency nam gan diem vang 1/3
- *    - duong chan troi (hang bien ngang manh) nam o 1/3 tren/duoi khung
- *    - phat khung cat ngang vung bien manh o mep (cat dut chu the)
- *    - thuong khung lon hon mot chut (giu nhieu canh, it crop qua tay)
- * 3. Tra khung tot nhat dang toa do chuan hoa 0..1 theo huong hien thi
- *    (da xoay theo rotationDegrees), kem nhan ti le va diem so.
+ * Buoc 1 - Trich dac trung canh:
+ *  - Ban do saliency (bien + tuong phan cuc bo + bao hoa mau + gan tam)
+ *  - Tam saliency + do tap trung chu the (chu the don manh hay tan man)
+ *  - Duong thang manh bang Hough-lite tren luoi: ngang, doc, cheo \ va /
+ *    (chieu phoi canh theo tung huong, lay duong manh nhat moi huong)
+ *  - Do doi xung trai-phai va tren-duoi (tuong quan guong, tim truc tot)
+ *  - Duong chan troi (hang bien ngang dai)
+ *  - Khoang trong: ti le vung sach (saliency thap) quanh chu the
  *
- * Chay tren executor nen, throttle ~5 lan/giay, STRATEGY_KEEP_ONLY_LATEST
- * o phia CameraX nen preview khong bi giat.
+ * Buoc 2 - Cham khung ung vien theo TUNG quy tac bo cuc, chon cap
+ * (khung + quy tac) diem cao nhat. Quy tac chi thang khi dac trung
+ * canh that su manh (gate theo cuong do), mac dinh la 1/3:
+ *  - 1/3          : tam saliency gan giao diem 1/3
+ *  - Diem vang    : tam saliency gan diem ti le vang 0,382 / 0,618
+ *  - Trung tam    : chu the don tap trung nam giua khung
+ *  - Doi xung     : khung can theo truc doi xung cua canh
+ *  - Duong dan    : duong thang manh huong vao trong khung, dan mat
+ *                   toi chu the (duong, loi di, hang cay, lan can...)
+ *  - Duong cheo   : duong cheo manh chay gan goc-toi-goc trong khung
+ *  - Khoang trong : chu the nho, xung quanh sach, nhieu khong gian tho
+ *  - Chan troi    : khung ngang, chan troi nam o 1/3 tren/duoi
+ *  - Khung trong khung: vien bien manh bao quanh mep khung (cua, vom,
+ *                   nhanh cay tao khung tu nhien) - thuong khi mep khung
+ *                   trung vung bien manh lien tuc
+ *
+ * Nhan hien tren preview: "Khung dep · <quy tac> · <ti le>".
  */
 class SmartFrameAnalyzer(
     private val onSuggestion: (Suggestion) -> Unit
@@ -38,7 +48,35 @@ class SmartFrameAnalyzer(
     data class Suggestion(
         val rect: RectF, // chuan hoa 0..1 theo huong hien thi
         val aspectLabel: String,
+        val ruleLabel: String,
         val score: Float
+    )
+
+    /** Duong thang manh: diem (x,y) chuan hoa + huong (dx,dy) don vi + cuong do 0..1 */
+    private data class Line(val x: Float, val y: Float, val dx: Float, val dy: Float, val strength: Float)
+
+    private class Scene(
+        val gw: Int, val gh: Int,
+        val sal: FloatArray,
+        val salIntegral: FloatArray,
+        val salXIntegral: FloatArray,
+        val salYIntegral: FloatArray,
+        val edgeIntegral: FloatArray,
+        val centroidX: Float, val centroidY: Float, // tam saliency toan canh
+        val concentration: Float, // 0..1 chu the tap trung
+        val cleanRatio: Float, // 0..1 ti le vung sach
+        val horizonY: Float,
+        val symAxisX: Float, val symScoreX: Float, // truc doi xung doc
+        val symAxisY: Float, val symScoreY: Float, // truc doi xung ngang
+        val lines: List<Line>,
+        val diagStrength: Float,
+        // Chan dung: vung da (skin-tone) xap xi nguoi/face khi chua co ML
+        val skinRatio: Float,
+        val skinCx: Float, val skinCy: Float,
+        val skinTop: Float,
+        val personTop: Float, val personBottom: Float,
+        val facingDir: Int, // -1 nhin trai, 0 khong ro, 1 nhin phai
+        val facingConf: Float
     )
 
     private var lastAnalyzeMs = 0L
@@ -65,11 +103,11 @@ class SmartFrameAnalyzer(
         val orientedW = if (rotation == 90 || rotation == 270) srcH else srcW
         val orientedH = if (rotation == 90 || rotation == 270) srcW else srcH
 
-        // Luoi phan tich: ~96 cot theo chieu ngang hien thi
         val gw = GRID_W
         val gh = max(24, (GRID_W.toFloat() * orientedH / orientedW).toInt())
         val luma = FloatArray(gw * gh)
         val sat = FloatArray(gw * gh)
+        val skin = FloatArray(gw * gh)
 
         val yPlane = image.planes[0]
         val uPlane = image.planes.getOrNull(1)
@@ -78,7 +116,6 @@ class SmartFrameAnalyzer(
         val uBuf = uPlane?.buffer
         val vBuf = vPlane?.buffer
 
-        // Lay mau theo toa do hien thi -> doi nguoc ve toa do cam bien
         for (gy in 0 until gh) {
             for (gx in 0 until gw) {
                 val nx = (gx + 0.5f) / gw
@@ -103,70 +140,41 @@ class SmartFrameAnalyzer(
                         val du = (uBuf.get(ui).toInt() and 0xFF) - 128
                         val dv = (vBuf.get(vi).toInt() and 0xFF) - 128
                         sat[gy * gw + gx] = min(1f, sqrt((du * du + dv * dv).toFloat()) / 110f)
+                        // Skin-tone theo Cb/Cr kinh dien: Cr 133-173, Cb 77-127, Cr>Cb
+                        val cb = du + 128
+                        val cr = dv + 128
+                        val yv = luma[gy * gw + gx]
+                        if (yv > 0.25f && cr in 133..173 && cb in 77..127 && cr > cb) {
+                            skin[gy * gw + gx] = 1f
+                        }
                     }
                 }
             }
         }
 
-        // Ban do saliency
-        val sal = FloatArray(gw * gh)
-        // Trung binh cuc bo bang integral image cua luma
-        val lumaIntegral = integral(luma, gw, gh)
-        for (y in 0 until gh) {
-            for (x in 0 until gw) {
-                val i = y * gw + x
-                val xl = luma[y * gw + max(0, x - 1)]
-                val xr = luma[y * gw + min(gw - 1, x + 1)]
-                val yu = luma[max(0, y - 1) * gw + x]
-                val yd = luma[min(gh - 1, y + 1) * gw + x]
-                val edge = min(1f, (abs(xr - xl) + abs(yd - yu)) * 2.2f)
-                val localMean = boxMean(lumaIntegral, gw, gh, x - 4, y - 4, x + 5, y + 5)
-                val contrast = min(1f, abs(luma[i] - localMean) * 3.2f)
-                // Trong so gan tam: chu the thuong khong nam sat mep
-                val dxn = (x + 0.5f) / gw - 0.5f
-                val dyn = (y + 0.5f) / gh - 0.5f
-                val centerW = 0.55f + 0.45f * exp(-(dxn * dxn + dyn * dyn) / 0.16f)
-                sal[i] = (0.52f * edge + 0.30f * contrast + 0.34f * sat[i]) * centerW
-            }
-        }
-        val salIntegral = integral(sal, gw, gh)
-        // Tong saliency co trong so toa do, de tinh tam saliency trong khung
-        val salX = FloatArray(gw * gh) { sal[it] * ((it % gw) + 0.5f) / gw }
-        val salY = FloatArray(gw * gh) { sal[it] * ((it / gw) + 0.5f) / gh }
-        val salXIntegral = integral(salX, gw, gh)
-        val salYIntegral = integral(salY, gw, gh)
+        val scene = buildScene(luma, sat, skin, gw, gh)
 
-        // Duong chan troi: hang co bien ngang (gradient doc) manh va dai
-        val horizonY = detectHorizon(luma, gw, gh)
-
-        // Sinh va cham khung ung vien
         val frameAspect = orientedW.toFloat() / orientedH.toFloat()
         var best: Suggestion? = null
         var bestScore = -Float.MAX_VALUE
         for ((aspect, label) in ASPECTS) {
             for (sizeFrac in SIZE_FRACS) {
-                // sizeFrac = ti le dien tich khung so voi khung goc
                 var wFrac = sqrt(sizeFrac * aspect / frameAspect)
                 var hFrac = wFrac * frameAspect / aspect
                 if (wFrac > 0.97f) { hFrac *= 0.97f / wFrac; wFrac = 0.97f }
                 if (hFrac > 0.97f) { wFrac *= 0.97f / hFrac; hFrac = 0.97f }
-                if (wFrac < 0.30f || hFrac < 0.30f) continue
-                val stepsX = 7
-                val stepsY = 7
-                for (sy in 0..stepsY) {
-                    for (sx in 0..stepsX) {
-                        val left = (1f - wFrac) * sx / stepsX
-                        val top = (1f - hFrac) * sy / stepsY
-                        val score = scoreCandidate(
-                            left, top, wFrac, hFrac,
-                            salIntegral, salXIntegral, salYIntegral,
-                            sal, gw, gh, horizonY
-                        )
+                if (wFrac < 0.28f || hFrac < 0.28f) continue
+                val steps = 8
+                for (sy in 0..steps) {
+                    for (sx in 0..steps) {
+                        val left = (1f - wFrac) * sx / steps
+                        val top = (1f - hFrac) * sy / steps
+                        val (score, rule) = scoreCandidate(scene, left, top, wFrac, hFrac, aspect)
                         if (score > bestScore) {
                             bestScore = score
                             best = Suggestion(
                                 RectF(left, top, left + wFrac, top + hFrac),
-                                label, score
+                                label, rule, score
                             )
                         }
                     }
@@ -176,69 +184,256 @@ class SmartFrameAnalyzer(
         return best
     }
 
-    private fun scoreCandidate(
-        left: Float, top: Float, wFrac: Float, hFrac: Float,
-        salIntegral: FloatArray, salXIntegral: FloatArray, salYIntegral: FloatArray,
-        sal: FloatArray, gw: Int, gh: Int, horizonY: Float
-    ): Float {
-        val x0 = (left * gw).toInt().coerceIn(0, gw - 1)
-        val y0 = (top * gh).toInt().coerceIn(0, gh - 1)
-        val x1 = ((left + wFrac) * gw).toInt().coerceIn(x0 + 1, gw)
-        val y1 = ((top + hFrac) * gh).toInt().coerceIn(y0 + 1, gh)
-        val areaCells = (x1 - x0) * (y1 - y0)
-        val salSum = boxSum(salIntegral, gw, x0, y0, x1, y1)
-        val density = salSum / areaCells
+    // ------------------------------------------------------------------
+    // Trich dac trung canh
+    // ------------------------------------------------------------------
 
-        // Tam saliency trong khung -> thuong gan diem vang 1/3
-        var thirdsBonus = 0f
-        if (salSum > 0.001f) {
-            val cx = boxSum(salXIntegral, gw, x0, y0, x1, y1) / salSum
-            val cy = boxSum(salYIntegral, gw, x0, y0, x1, y1) / salSum
-            val rx = (cx - left) / wFrac
-            val ry = (cy - top) / hFrac
-            val tx = min(abs(rx - 1f / 3f), abs(rx - 2f / 3f))
-            val ty = min(abs(ry - 1f / 3f), abs(ry - 2f / 3f))
-            thirdsBonus = 0.16f * exp(-(tx * tx + ty * ty) / 0.045f)
-            // Tam saliency sat mep khung: chu the bi cat -> phat
-            val edgeDist = min(min(rx, 1f - rx), min(ry, 1f - ry))
-            if (edgeDist < 0.10f) thirdsBonus -= 0.10f * (0.10f - edgeDist) / 0.10f
+    private fun buildScene(luma: FloatArray, sat: FloatArray, skin: FloatArray, gw: Int, gh: Int): Scene {
+        val sal = FloatArray(gw * gh)
+        val edgeMag = FloatArray(gw * gh)
+        val gradX = FloatArray(gw * gh)
+        val gradY = FloatArray(gw * gh)
+        val lumaIntegral = integral(luma, gw, gh)
+        for (y in 0 until gh) {
+            for (x in 0 until gw) {
+                val i = y * gw + x
+                val gx = luma[y * gw + min(gw - 1, x + 1)] - luma[y * gw + max(0, x - 1)]
+                val gy = luma[min(gh - 1, y + 1) * gw + x] - luma[max(0, y - 1) * gw + x]
+                gradX[i] = gx; gradY[i] = gy
+                val edge = min(1f, (abs(gx) + abs(gy)) * 2.2f)
+                edgeMag[i] = edge
+                val localMean = boxMean(lumaIntegral, gw, gh, x - 4, y - 4, x + 5, y + 5)
+                val contrast = min(1f, abs(luma[i] - localMean) * 3.2f)
+                val dxn = (x + 0.5f) / gw - 0.5f
+                val dyn = (y + 0.5f) / gh - 0.5f
+                val centerW = 0.55f + 0.45f * exp(-(dxn * dxn + dyn * dyn) / 0.16f)
+                sal[i] = (0.52f * edge + 0.30f * contrast + 0.34f * sat[i]) * centerW
+            }
+        }
+        val salIntegral = integral(sal, gw, gh)
+        val salX = FloatArray(gw * gh) { sal[it] * ((it % gw) + 0.5f) / gw }
+        val salY = FloatArray(gw * gh) { sal[it] * ((it / gw) + 0.5f) / gh }
+
+        // Tam saliency + do tap trung: ti le saliency trong vung 30%x30%
+        // quanh tam so voi tong; cao = chu the don ro rang
+        val totalSal = boxSum(salIntegral, gw, 0, 0, gw, gh).coerceAtLeast(0.001f)
+        val cx = boxSum(integral(salX, gw, gh), gw, 0, 0, gw, gh) / totalSal
+        val cy = boxSum(integral(salY, gw, gh), gw, 0, 0, gw, gh) / totalSal
+        val bx0 = ((cx - 0.15f) * gw).toInt().coerceIn(0, gw - 1)
+        val by0 = ((cy - 0.15f) * gh).toInt().coerceIn(0, gh - 1)
+        val bx1 = ((cx + 0.15f) * gw).toInt().coerceIn(bx0 + 1, gw)
+        val by1 = ((cy + 0.15f) * gh).toInt().coerceIn(by0 + 1, gh)
+        val concentration = (boxSum(salIntegral, gw, bx0, by0, bx1, by1) / totalSal)
+            .coerceIn(0f, 1f)
+
+        var clean = 0
+        for (v in sal) if (v < 0.06f) clean++
+        val cleanRatio = clean.toFloat() / sal.size
+
+        val (symAxisX, symScoreX) = symmetry(luma, gw, gh, vertical = true)
+        val (symAxisY, symScoreY) = symmetry(luma, gw, gh, vertical = false)
+        val lines = detectLines(gradX, gradY, edgeMag, gw, gh)
+        val diagStrength = lines
+            .filter { abs(it.dx) > 0.35f && abs(it.dy) > 0.35f }
+            .maxOfOrNull { it.strength } ?: 0f
+
+        // --- Chan dung: cum da + than nguoi xap xi ---
+        var skinCount = 0f; var skinSx = 0f; var skinSy = 0f
+        var skinTopRow = gh; var skinBotRow = -1
+        for (y in 0 until gh) for (x in 0 until gw) {
+            val v = skin[y * gw + x]
+            if (v > 0f) {
+                skinCount += v
+                skinSx += v * (x + 0.5f) / gw
+                skinSy += v * (y + 0.5f) / gh
+                if (y < skinTopRow) skinTopRow = y
+                if (y > skinBotRow) skinBotRow = y
+            }
+        }
+        val skinRatio = skinCount / (gw * gh)
+        val skinCx = if (skinCount > 0f) skinSx / skinCount else 0.5f
+        val skinCy = if (skinCount > 0f) skinSy / skinCount else 0.5f
+        val skinTop = if (skinBotRow >= 0) skinTopRow.toFloat() / gh else 0f
+        // Than nguoi: cot quanh cum da, hang nao co saliency manh
+        var personTop = skinTop
+        var personBottom = if (skinBotRow >= 0) (skinBotRow + 1).toFloat() / gh else 1f
+        if (skinCount > 4f) {
+            val colHalf = max(3, (0.16f * gw).toInt())
+            val ccx = (skinCx * gw).toInt()
+            var topRow = gh; var botRow = -1
+            for (y in 0 until gh) {
+                var mass = 0f
+                for (x in max(0, ccx - colHalf)..min(gw - 1, ccx + colHalf)) {
+                    mass += sal[y * gw + x]
+                }
+                if (mass / (2 * colHalf + 1) > 0.10f) {
+                    if (y < topRow) topRow = y
+                    if (y > botRow) botRow = y
+                }
+            }
+            if (botRow > topRow) {
+                personTop = min(personTop, topRow.toFloat() / gh)
+                personBottom = max(personBottom, (botRow + 1).toFloat() / gh)
+            }
+        }
+        // Huong nhin xap xi: bat doi xung khoi luong bien/da trai-phai
+        // quanh cum da (mat nghien ve huong nhin thuong nhieu chi tiet hon).
+        // Yeu, chi dung khi bat doi xung ro; chinh xac can ML face sau nay.
+        var facingDir = 0
+        var facingConf = 0f
+        if (skinCount > 8f) {
+            val ccx = (skinCx * gw).toInt()
+            val r0 = max(0, skinTopRow - 2)
+            val r1 = min(gh - 1, skinBotRow + 4)
+            var leftMass = 0f; var rightMass = 0f
+            for (y in r0..r1) {
+                for (x in max(0, ccx - 14) until ccx) leftMass += sal[y * gw + x] + skin[y * gw + x]
+                for (x in ccx..min(gw - 1, ccx + 14)) rightMass += sal[y * gw + x] + skin[y * gw + x]
+            }
+            val tot = leftMass + rightMass
+            if (tot > 0.01f) {
+                val asym = (rightMass - leftMass) / tot
+                if (abs(asym) > 0.16f) {
+                    facingDir = if (asym > 0f) 1 else -1
+                    facingConf = min(1f, (abs(asym) - 0.16f) / 0.25f)
+                }
+            }
         }
 
-        // Chan troi nam o 1/3 tren hoac duoi khung thi dep
-        var horizonBonus = 0f
-        if (horizonY >= 0f && horizonY in top..(top + hFrac)) {
-            val ry = (horizonY - top) / hFrac
-            val d = min(abs(ry - 1f / 3f), abs(ry - 2f / 3f))
-            horizonBonus = 0.14f * exp(-d * d / 0.02f)
-            // Chan troi chia doi khung dung giua: tru diem nhe
-            if (abs(ry - 0.5f) < 0.06f) horizonBonus -= 0.05f
-        }
-
-        // Phat cat ngang vung saliency manh o mep khung (cat dut chu the),
-        // tru mep trung voi mep khung goc (khong cat gi ca)
-        var borderPenalty = 0f
-        var borderCount = 0
-        if (left > 0.02f) {
-            for (y in y0 until y1) { borderPenalty += sal[y * gw + x0]; borderCount++ }
-        }
-        if (left + wFrac < 0.98f) {
-            for (y in y0 until y1) { borderPenalty += sal[y * gw + (x1 - 1)]; borderCount++ }
-        }
-        if (top > 0.02f) {
-            for (x in x0 until x1) { borderPenalty += sal[y0 * gw + x]; borderCount++ }
-        }
-        if (top + hFrac < 0.98f) {
-            for (x in x0 until x1) { borderPenalty += sal[(y1 - 1) * gw + x]; borderCount++ }
-        }
-        if (borderCount > 0) borderPenalty = borderPenalty / borderCount * 0.35f
-
-        // Thuong khung lon: giu nhieu canh, tranh crop qua tay vao chi tiet
-        val sizeBonus = 0.10f * sqrt(wFrac * hFrac)
-
-        return density * 1.6f + thirdsBonus + horizonBonus + sizeBonus - borderPenalty
+        return Scene(
+            gw, gh, sal, salIntegral,
+            integral(salX, gw, gh), integral(salY, gw, gh),
+            integral(edgeMag, gw, gh),
+            cx, cy, concentration, cleanRatio,
+            detectHorizon(luma, gw, gh),
+            symAxisX, symScoreX, symAxisY, symScoreY,
+            lines, diagStrength,
+            skinRatio, skinCx, skinCy, skinTop,
+            personTop, personBottom, facingDir, facingConf
+        )
     }
 
-    /** Tra vi tri chan troi chuan hoa 0..1, hoac -1 neu khong ro. */
+    /**
+     * Do doi xung guong: thu truc quanh giua khung, tinh sai khac trung
+     * binh giua hai nua guong tren luma. Tra (vi tri truc 0..1, diem 0..1).
+     * Canh doi xung that (mat tien nha, cau, bong nuoc) diem cao.
+     */
+    private fun symmetry(luma: FloatArray, gw: Int, gh: Int, vertical: Boolean): Pair<Float, Float> {
+        var bestAxis = 0.5f
+        var bestScore = 0f
+        val dim = if (vertical) gw else gh
+        for (off in -6..6) {
+            val axis = dim / 2 + off
+            var diff = 0f
+            var n = 0
+            val step = 2 // lay mau cach 2 o cho nhanh
+            if (vertical) {
+                for (y in 0 until gh step step) {
+                    for (d in 2 until min(axis, gw - axis) step step) {
+                        diff += abs(luma[y * gw + axis - d] - luma[y * gw + axis + d])
+                        n++
+                    }
+                }
+            } else {
+                for (x in 0 until gw step step) {
+                    for (d in 2 until min(axis, gh - axis) step step) {
+                        diff += abs(luma[(axis - d) * gw + x] - luma[(axis + d) * gw + x])
+                        n++
+                    }
+                }
+            }
+            if (n == 0) continue
+            // Sai khac trung binh ~0.05 = doi xung tot; ~0.25 = khong doi xung
+            val score = (1f - (diff / n) / 0.25f).coerceIn(0f, 1f)
+            if (score > bestScore) {
+                bestScore = score
+                bestAxis = axis.toFloat() / dim
+            }
+        }
+        return bestAxis to bestScore
+    }
+
+    /**
+     * Hough-lite: chieu bien manh theo 4 huong duong (ngang, doc, cheo
+     * xuong \, cheo len /), moi huong lay duong tich luy manh nhat.
+     * O bien chi tinh khi huong gradient vuong goc huong duong.
+     */
+    private fun detectLines(
+        gradX: FloatArray, gradY: FloatArray, edgeMag: FloatArray,
+        gw: Int, gh: Int
+    ): List<Line> {
+        val lines = mutableListOf<Line>()
+        // Duong ngang: gradient doc manh, tich luy theo hang
+        run {
+            var bestRow = -1; var best = 0f
+            for (y in 1 until gh - 1) {
+                var sum = 0f; var strong = 0
+                for (x in 0 until gw) {
+                    val g = abs(gradY[y * gw + x])
+                    if (g > abs(gradX[y * gw + x])) { sum += g; if (g > 0.14f) strong++ }
+                }
+                val s = (sum / gw) * (strong.toFloat() / gw)
+                if (s > best) { best = s; bestRow = y }
+            }
+            if (bestRow >= 0) lines += Line(
+                0.5f, (bestRow + 0.5f) / gh, 1f, 0f,
+                (best / 0.10f).coerceIn(0f, 1f)
+            )
+        }
+        // Duong doc: gradient ngang manh, tich luy theo cot
+        run {
+            var bestCol = -1; var best = 0f
+            for (x in 1 until gw - 1) {
+                var sum = 0f; var strong = 0
+                for (y in 0 until gh) {
+                    val g = abs(gradX[y * gw + x])
+                    if (g > abs(gradY[y * gw + x])) { sum += g; if (g > 0.14f) strong++ }
+                }
+                val s = (sum / gh) * (strong.toFloat() / gh)
+                if (s > best) { best = s; bestCol = x }
+            }
+            if (bestCol >= 0) lines += Line(
+                (bestCol + 0.5f) / gw, 0.5f, 0f, 1f,
+                (best / 0.10f).coerceIn(0f, 1f)
+            )
+        }
+        // Duong cheo: tich luy theo (x-y) cho \ va (x+y) cho /
+        for (down in listOf(true, false)) {
+            val bins = HashMap<Int, Float>()
+            val counts = HashMap<Int, Int>()
+            for (y in 0 until gh) {
+                for (x in 0 until gw) {
+                    val i = y * gw + x
+                    if (edgeMag[i] < 0.22f) continue
+                    // Gradient phai vuong goc duong cheo: gx ~ -gy (\) hoac gx ~ gy (/)
+                    val gx = gradX[i]; val gy = gradY[i]
+                    val align = if (down) abs(gx + gy) else abs(gx - gy)
+                    val orth = if (down) abs(gx - gy) else abs(gx + gy)
+                    if (align > orth) continue
+                    val key = if (down) (x - y) / 2 else (x + y) / 2
+                    bins[key] = (bins[key] ?: 0f) + edgeMag[i]
+                    counts[key] = (counts[key] ?: 0) + 1
+                }
+            }
+            val bestEntry = bins.maxByOrNull { it.value } ?: continue
+            val diagLen = min(gw, gh).toFloat()
+            val strength = ((counts[bestEntry.key] ?: 0) / diagLen).coerceIn(0f, 1f)
+            if (strength < 0.18f) continue
+            // Diem giua duong cheo trong khung chuan hoa
+            val k = bestEntry.key * 2
+            val (px, py) = if (down) {
+                val x = ((k + gh / 2).coerceIn(0, gw - 1))
+                x.toFloat() / gw to (x - k).coerceIn(0, gh - 1).toFloat() / gh
+            } else {
+                val x = ((k - gh / 2).coerceIn(0, gw - 1))
+                x.toFloat() / gw to (k - x).coerceIn(0, gh - 1).toFloat() / gh
+            }
+            val inv = 1f / sqrt(2f)
+            lines += Line(px, py, inv, if (down) inv else -inv, strength)
+        }
+        return lines
+    }
+
     private fun detectHorizon(luma: FloatArray, gw: Int, gh: Int): Float {
         var bestRow = -1
         var bestStrength = 0f
@@ -250,10 +445,8 @@ class SmartFrameAnalyzer(
                 sum += g
                 if (g > 0.16f) strong++
             }
-            // Chan troi that: bien ngang keo dai gan het chieu ngang
             val coverage = strong.toFloat() / gw
             val strength = (sum / gw) * coverage
-            // Bo qua sat mep tren/duoi (thuong la vat gan may)
             val ny = (y + 0.5f) / gh
             if (ny in 0.12f..0.88f && coverage > 0.45f && strength > bestStrength) {
                 bestStrength = strength
@@ -262,6 +455,209 @@ class SmartFrameAnalyzer(
         }
         return if (bestRow >= 0 && bestStrength > 0.035f) (bestRow + 0.5f) / gh else -1f
     }
+
+    // ------------------------------------------------------------------
+    // Cham khung theo tung quy tac bo cuc
+    // ------------------------------------------------------------------
+
+    private fun scoreCandidate(
+        s: Scene, left: Float, top: Float, wFrac: Float, hFrac: Float, aspect: Float
+    ): Pair<Float, String> {
+        val gw = s.gw; val gh = s.gh
+        val x0 = (left * gw).toInt().coerceIn(0, gw - 1)
+        val y0 = (top * gh).toInt().coerceIn(0, gh - 1)
+        val x1 = ((left + wFrac) * gw).toInt().coerceIn(x0 + 1, gw)
+        val y1 = ((top + hFrac) * gh).toInt().coerceIn(y0 + 1, gh)
+        val areaCells = (x1 - x0) * (y1 - y0)
+        val salSum = boxSum(s.salIntegral, gw, x0, y0, x1, y1)
+        val density = salSum / areaCells
+
+        // Tam saliency trong khung (toa do tuong doi 0..1 trong khung)
+        var rx = 0.5f; var ry = 0.5f
+        if (salSum > 0.001f) {
+            val cx = boxSum(s.salXIntegral, gw, x0, y0, x1, y1) / salSum
+            val cy = boxSum(s.salYIntegral, gw, x0, y0, x1, y1) / salSum
+            rx = (cx - left) / wFrac
+            ry = (cy - top) / hFrac
+        }
+
+        // Diem nen: mat do chu the + khung lon - cat dut chu the o mep
+        var borderPenalty = 0f
+        var borderCount = 0
+        var borderEdge = 0f
+        if (left > 0.02f) for (y in y0 until y1) {
+            borderPenalty += s.sal[y * gw + x0]; borderCount++
+        }
+        if (left + wFrac < 0.98f) for (y in y0 until y1) {
+            borderPenalty += s.sal[y * gw + (x1 - 1)]; borderCount++
+        }
+        if (top > 0.02f) for (x in x0 until x1) {
+            borderPenalty += s.sal[y0 * gw + x]; borderCount++
+        }
+        if (top + hFrac < 0.98f) for (x in x0 until x1) {
+            borderPenalty += s.sal[(y1 - 1) * gw + x]; borderCount++
+        }
+        if (borderCount > 0) {
+            borderEdge = borderPenalty / borderCount
+            borderPenalty = borderEdge * 0.35f
+        }
+        val base = density * 1.6f + 0.10f * sqrt(wFrac * hFrac) - borderPenalty
+        val edgeDist = min(min(rx, 1f - rx), min(ry, 1f - ry))
+        val edgeCutPenalty = if (edgeDist < 0.10f) 0.10f * (0.10f - edgeDist) / 0.10f else 0f
+
+        // --- Tung quy tac: diem thuong rieng, gate theo dac trung canh ---
+        val rules = mutableListOf<Pair<Float, String>>()
+
+        // 1/3: tam chu the gan giao diem 1/3 (mac dinh, luon kha dung)
+        run {
+            val tx = min(abs(rx - 1f / 3f), abs(rx - 2f / 3f))
+            val ty = min(abs(ry - 1f / 3f), abs(ry - 2f / 3f))
+            rules += 0.16f * exp(-(tx * tx + ty * ty) / 0.045f) to "1/3"
+        }
+        // Diem vang ti le vang: 0,382 / 0,618
+        run {
+            val tx = min(abs(rx - 0.382f), abs(rx - 0.618f))
+            val ty = min(abs(ry - 0.382f), abs(ry - 0.618f))
+            rules += 0.13f * exp(-(tx * tx + ty * ty) / 0.03f) to "Điểm vàng"
+        }
+        // Trung tam: chu the don tap trung, dat giua khung (doi xung phu tro)
+        run {
+            val d2 = (rx - 0.5f) * (rx - 0.5f) + (ry - 0.5f) * (ry - 0.5f)
+            val gate = s.concentration * (0.6f + 0.4f * max(s.symScoreX, s.symScoreY))
+            rules += 0.20f * gate * exp(-d2 / 0.03f) to "Trung tâm"
+        }
+        // Doi xung: tam khung trung truc doi xung manh cua canh
+        run {
+            val centerX = left + wFrac / 2f
+            val centerY = top + hFrac / 2f
+            val bx = if (s.symScoreX > 0.55f)
+                0.22f * s.symScoreX * exp(-sq(centerX - s.symAxisX) / 0.01f) else 0f
+            val by = if (s.symScoreY > 0.55f)
+                0.22f * s.symScoreY * exp(-sq(centerY - s.symAxisY) / 0.01f) else 0f
+            if (bx > 0f || by > 0f) rules += max(bx, by) to "Đối xứng"
+        }
+        // Duong dan: duong thang manh di qua khung va huong toi chu the
+        run {
+            var bestLead = 0f
+            for (line in s.lines) {
+                if (line.strength < 0.30f) continue
+                // Khoang cach tu tam chu the (toan canh) toi duong thang
+                val vx = s.centroidX - line.x
+                val vy = s.centroidY - line.y
+                val dist = abs(vx * line.dy - vy * line.dx)
+                val along = vx * line.dx + vy * line.dy
+                // Duong phai keo dai vao khung: diem tren duong nam trong khung
+                val inFrame = line.x in left..(left + wFrac) && line.y in top..(top + hFrac)
+                if (!inFrame) continue
+                val score = line.strength *
+                    exp(-dist * dist / 0.04f) *
+                    (0.5f + 0.5f * exp(-sq(abs(along) - 0.25f) / 0.08f))
+                if (score > bestLead) bestLead = score
+            }
+            if (bestLead > 0f) rules += 0.20f * bestLead to "Đường dẫn"
+        }
+        // Duong cheo: duong cheo manh chay xuyen khung gan goc-toi-goc
+        run {
+            if (s.diagStrength > 0.30f) {
+                val diagLine = s.lines
+                    .filter { abs(it.dx) > 0.35f && abs(it.dy) > 0.35f }
+                    .maxByOrNull { it.strength }
+                if (diagLine != null) {
+                    val centerX = left + wFrac / 2f
+                    val centerY = top + hFrac / 2f
+                    val dist = abs(
+                        (centerX - diagLine.x) * diagLine.dy -
+                            (centerY - diagLine.y) * diagLine.dx
+                    )
+                    // Khung gan vuong/ngang de duong cheo dep hon
+                    val aspectFit = exp(-sq(lnAspect(aspect)) / 0.8f)
+                    rules += 0.20f * s.diagStrength * aspectFit *
+                        exp(-dist * dist / 0.02f) to "Đường chéo"
+                }
+            }
+        }
+        // Khoang trong: chu the nho tap trung, khung rong sach xung quanh
+        run {
+            val gate = s.concentration * s.cleanRatio
+            if (gate > 0.18f) {
+                val roomy = sqrt(wFrac * hFrac) // khung lon = nhieu khoang tho
+                val offCenter = exp(
+                    -(sq(rx - 0.5f) + sq(ry - 0.5f)) / 0.12f
+                )
+                rules += 0.18f * gate * roomy * (0.4f + 0.6f * offCenter) to "Khoảng trống"
+            }
+        }
+        // Chan troi: khung ngang, chan troi o 1/3
+        run {
+            if (s.horizonY >= 0f && aspect > 1.2f && s.horizonY in top..(top + hFrac)) {
+                val hry = (s.horizonY - top) / hFrac
+                val d = min(abs(hry - 1f / 3f), abs(hry - 2f / 3f))
+                var bonus = 0.18f * exp(-d * d / 0.02f)
+                if (abs(hry - 0.5f) < 0.06f) bonus -= 0.05f
+                rules += bonus to "Chân trời 1/3"
+            }
+        }
+        // Khung trong khung: mep khung trung vien bien manh lien tuc
+        // (cua so, vom cong, nhanh cay tao khung tu nhien quanh chu the)
+        run {
+            if (borderEdge > 0.28f && density > 0.10f) {
+                rules += 0.14f * min(1f, borderEdge / 0.5f) to "Khung trong khung"
+            }
+        }
+
+        // Chan dung nguoi: look room theo huong nhin, eye-line 1/3 tren,
+        // headroom vua phai, tranh cat khop (co/goi/co chan)
+        run {
+            val hasPerson = s.skinRatio in 0.002f..0.20f && s.skinCy in top..(top + hFrac) &&
+                s.skinCx in left..(left + wFrac)
+            if (hasPerson && aspect <= 1.34f) {
+                val eyeRel = (s.skinCy - top) / hFrac
+                val headRel = (s.skinTop - top) / hFrac
+                val subjRx = (s.skinCx - left) / wFrac
+                var bonus = 0f
+                // Eye-line gan 1/3 tren
+                bonus += 0.09f * exp(-sq(eyeRel - 0.34f) / 0.02f)
+                // Headroom: dinh dau cach mep tren ~10% khung; cat dau/trong qua deu phat
+                bonus += 0.06f * exp(-sq(headRel - 0.10f) / 0.012f)
+                if (headRel < 0.02f) bonus -= 0.08f
+                if (headRel > 0.30f) bonus -= 0.05f
+                // Look room: nhin phai -> nguoi o 1/3 trai, 2/3 trong huong nhin
+                val lookTarget = when {
+                    s.facingDir > 0 -> 0.34f
+                    s.facingDir < 0 -> 0.66f
+                    else -> if (abs(subjRx - 1f / 3f) < abs(subjRx - 2f / 3f)) 1f / 3f else 2f / 3f
+                }
+                val lookWeight = 0.5f + 0.5f * s.facingConf
+                bonus += 0.10f * lookWeight * exp(-sq(subjRx - lookTarget) / 0.03f)
+                // Tranh cat khop: mep duoi khung roi vao co/goi/co chan thi phat,
+                // roi vao nguc/eo/dui hoac het nguoi thi thuong
+                val personH = (s.personBottom - s.personTop).coerceAtLeast(0.05f)
+                val bottomRel = ((top + hFrac) - s.personTop) / personH
+                if (bottomRel in 0.05f..1.05f) {
+                    for (joint in listOf(0.16f, 0.72f, 0.92f)) {
+                        bonus -= 0.07f * exp(-sq(bottomRel - joint) / 0.004f)
+                    }
+                    for (good in listOf(0.38f, 0.52f, 0.64f, 1.0f)) {
+                        bonus += 0.035f * exp(-sq(bottomRel - good) / 0.01f)
+                    }
+                }
+                // Khung doc hop chan dung hon khung ngang
+                if (aspect < 1f) bonus += 0.03f
+                rules += bonus to "Chân dung"
+            }
+        }
+
+        val (ruleBonus, ruleName) = rules.maxByOrNull { it.first } ?: (0f to "1/3")
+        return (base + ruleBonus - edgeCutPenalty) to ruleName
+    }
+
+    private fun sq(v: Float) = v * v
+    private fun lnAspect(a: Float): Float =
+        if (a >= 1f) kotlin.math.ln(a) else -kotlin.math.ln(1f / a)
+
+    // ------------------------------------------------------------------
+    // Integral image helpers
+    // ------------------------------------------------------------------
 
     private fun integral(src: FloatArray, gw: Int, gh: Int): FloatArray {
         val out = FloatArray((gw + 1) * (gh + 1))
