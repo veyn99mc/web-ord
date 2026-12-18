@@ -3,6 +3,14 @@ package com.veyn99mc.timelapse
 import android.graphics.RectF
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
+import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.objects.DetectedObject
+import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.ObjectDetector
+import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
@@ -76,24 +84,119 @@ class SmartFrameAnalyzer(
         val skinTop: Float,
         val personTop: Float, val personBottom: Float,
         val facingDir: Int, // -1 nhin trai, 0 khong ro, 1 nhin phai
-        val facingConf: Float
+        val facingConf: Float,
+        // ML Kit (v1.13): box chuan hoa 0..1 theo huong hien thi
+        val mlFace: RectF?,
+        val mlEulerY: Float,
+        val mlObjects: List<RectF>
     )
 
     private var lastAnalyzeMs = 0L
 
+    // --- ML Kit bundled (face + object), chay async, drop khung khi ban ---
+    private val faceDetector: FaceDetector? by lazy {
+        try {
+            FaceDetection.getClient(
+                FaceDetectorOptions.Builder()
+                    .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                    .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+                    .setMinFaceSize(0.08f)
+                    .build()
+            )
+        } catch (_: Exception) { null }
+    }
+    private val objectDetector: ObjectDetector? by lazy {
+        try {
+            ObjectDetection.getClient(
+                ObjectDetectorOptions.Builder()
+                    .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
+                    .enableMultipleObjects()
+                    .enableClassification()
+                    .build()
+            )
+        } catch (_: Exception) { null }
+    }
+    @Volatile private var mlFaceBox: RectF? = null
+    @Volatile private var mlEulerY = 0f
+    @Volatile private var mlObjectBoxes: List<RectF> = emptyList()
+    @Volatile private var mlUpdatedMs = 0L
+    @Volatile private var faceBusy = false
+    @Volatile private var objectBusy = false
+    private var lastFaceMs = 0L
+    private var lastObjectMs = 0L
+
     override fun analyze(image: ImageProxy) {
+        var handedToMl = false
         try {
             val now = System.currentTimeMillis()
-            if (now - lastAnalyzeMs < THROTTLE_MS) return
-            lastAnalyzeMs = now
-            val suggestion = analyzeFrame(image) ?: return
-            onSuggestion(suggestion)
+            if (now - lastAnalyzeMs >= THROTTLE_MS) {
+                lastAnalyzeMs = now
+                analyzeFrame(image)?.let { onSuggestion(it) }
+            }
+            // ML Kit: mat ~10fps, vat the ~5fps, chi khi detector ranh
+            val media = image.image
+            if (media != null) {
+                val rotation = image.imageInfo.rotationDegrees
+                val orientedW = if (rotation == 90 || rotation == 270) image.height else image.width
+                val orientedH = if (rotation == 90 || rotation == 270) image.width else image.height
+                val wantFace = faceDetector != null && !faceBusy && now - lastFaceMs >= 100
+                val wantObject = objectDetector != null && !objectBusy && now - lastObjectMs >= 200
+                if (wantFace || wantObject) {
+                    val input = InputImage.fromMediaImage(media, rotation)
+                    var pending = 0
+                    if (wantFace) {
+                        faceBusy = true; lastFaceMs = now; pending++
+                        faceDetector!!.process(input)
+                            .addOnSuccessListener { faces ->
+                                val f = faces.maxByOrNull {
+                                    it.boundingBox.width() * it.boundingBox.height()
+                                }
+                                if (f != null) {
+                                    mlFaceBox = normBox(f.boundingBox, orientedW, orientedH)
+                                    mlEulerY = f.headEulerAngleY
+                                } else {
+                                    mlFaceBox = null; mlEulerY = 0f
+                                }
+                                mlUpdatedMs = System.currentTimeMillis()
+                            }
+                            .addOnCompleteListener {
+                                faceBusy = false
+                                if (--pending == 0) image.close()
+                            }
+                    }
+                    if (wantObject) {
+                        objectBusy = true; lastObjectMs = now; pending++
+                        objectDetector!!.process(input)
+                            .addOnSuccessListener { objects: List<DetectedObject> ->
+                                mlObjectBoxes = objects
+                                    .sortedByDescending {
+                                        it.boundingBox.width() * it.boundingBox.height()
+                                    }
+                                    .take(5)
+                                    .map { normBox(it.boundingBox, orientedW, orientedH) }
+                                mlUpdatedMs = System.currentTimeMillis()
+                            }
+                            .addOnCompleteListener {
+                                objectBusy = false
+                                if (--pending == 0) image.close()
+                            }
+                    }
+                    handedToMl = pending > 0
+                }
+            }
         } catch (_: Exception) {
             // Bo qua khung loi, khung sau phan tich tiep
         } finally {
-            image.close()
+            if (!handedToMl) image.close()
         }
     }
+
+    private fun normBox(box: android.graphics.Rect, w: Int, h: Int): RectF = RectF(
+        (box.left.toFloat() / w).coerceIn(0f, 1f),
+        (box.top.toFloat() / h).coerceIn(0f, 1f),
+        (box.right.toFloat() / w).coerceIn(0f, 1f),
+        (box.bottom.toFloat() / h).coerceIn(0f, 1f)
+    )
 
     private fun analyzeFrame(image: ImageProxy): Suggestion? {
         val rotation = image.imageInfo.rotationDegrees
@@ -181,7 +284,11 @@ class SmartFrameAnalyzer(
                 }
             }
         }
-        return best
+        val b = best ?: return null
+        val mlUsed = scene.mlFace != null || scene.mlObjects.isNotEmpty()
+        return if (mlUsed && !b.ruleLabel.contains("AI")) {
+            b.copy(ruleLabel = b.ruleLabel + " · AI")
+        } else b
     }
 
     // ------------------------------------------------------------------
@@ -309,7 +416,10 @@ class SmartFrameAnalyzer(
             symAxisX, symScoreX, symAxisY, symScoreY,
             lines, diagStrength,
             skinRatio, skinCx, skinCy, skinTop,
-            personTop, personBottom, facingDir, facingConf
+            personTop, personBottom, facingDir, facingConf,
+            if (System.currentTimeMillis() - mlUpdatedMs < 1200) mlFaceBox else null,
+            mlEulerY,
+            if (System.currentTimeMillis() - mlUpdatedMs < 1200) mlObjectBoxes else emptyList()
         )
     }
 
@@ -605,15 +715,48 @@ class SmartFrameAnalyzer(
             }
         }
 
+        // Chu the AI (ML Kit object detection): khung chua tron vat the
+        // chinh, tam vat the gan diem 1/3 hoac trung tam thi thuong;
+        // cat ngang vat the o mep khung thi phat.
+        run {
+            var bestObj = 0f
+            for (obj in s.mlObjects) {
+                val ocx = obj.centerX(); val ocy = obj.centerY()
+                if (ocx !in left..(left + wFrac) || ocy !in top..(top + hFrac)) continue
+                val orx = (ocx - left) / wFrac
+                val ory = (ocy - top) / hFrac
+                val tx = min(abs(orx - 1f / 3f), abs(orx - 2f / 3f))
+                val ty = min(abs(ory - 1f / 3f), abs(ory - 2f / 3f))
+                var score = 0.16f * exp(-(tx * tx + ty * ty) / 0.04f)
+                val dc = sq(orx - 0.5f) + sq(ory - 0.5f)
+                score = max(score, 0.12f * exp(-dc / 0.03f))
+                // Vat the bi cat o mep khung: phat
+                val cut = (obj.left < left && obj.right > left) ||
+                    (obj.left < left + wFrac && obj.right > left + wFrac) ||
+                    (obj.top < top && obj.bottom > top) ||
+                    (obj.top < top + hFrac && obj.bottom > top + hFrac)
+                if (cut) score -= 0.08f
+                if (score > bestObj) bestObj = score
+            }
+            if (bestObj > 0f) rules += bestObj to "Chủ thể"
+        }
+
         // Chan dung nguoi: look room theo huong nhin, eye-line 1/3 tren,
         // headroom vua phai, tranh cat khop (co/goi/co chan)
         run {
-            val hasPerson = s.skinRatio in 0.002f..0.20f && s.skinCy in top..(top + hFrac) &&
-                s.skinCx in left..(left + wFrac)
+            val face = s.mlFace
+            val faceCx = face?.centerX() ?: s.skinCx
+            val faceCy = face?.centerY() ?: s.skinCy
+            val hasPerson = (face != null || s.skinRatio in 0.002f..0.20f) &&
+                faceCy in top..(top + hFrac) && faceCx in left..(left + wFrac)
             if (hasPerson && aspect <= 1.34f) {
-                val eyeRel = (s.skinCy - top) / hFrac
-                val headRel = (s.skinTop - top) / hFrac
-                val subjRx = (s.skinCx - left) / wFrac
+                // ML Kit: mat that, eye-line ~35% tu dinh box mat;
+                // khong co ML thi xap xi vung da nhu v1.12
+                val eyeY = if (face != null) face.top + face.height() * 0.35f else s.skinCy
+                val headTop = face?.top ?: s.skinTop
+                val eyeRel = (eyeY - top) / hFrac
+                val headRel = (headTop - top) / hFrac
+                val subjRx = (faceCx - left) / wFrac
                 var bonus = 0f
                 // Eye-line gan 1/3 tren
                 bonus += 0.09f * exp(-sq(eyeRel - 0.34f) / 0.02f)
@@ -622,12 +765,20 @@ class SmartFrameAnalyzer(
                 if (headRel < 0.02f) bonus -= 0.08f
                 if (headRel > 0.30f) bonus -= 0.05f
                 // Look room: nhin phai -> nguoi o 1/3 trai, 2/3 trong huong nhin
+                // Huong nhin: ML Euler Y chinh xac hon bat doi xung da.
+                // Euler Y duong = mat quay ve phia phai khung hinh
+                // (can kiem chung tren may that, co the phai dao dau).
+                val mlFacing = when {
+                    face != null && s.mlEulerY > 12f -> 1
+                    face != null && s.mlEulerY < -12f -> -1
+                    else -> s.facingDir
+                }
                 val lookTarget = when {
-                    s.facingDir > 0 -> 0.34f
-                    s.facingDir < 0 -> 0.66f
+                    mlFacing > 0 -> 0.34f
+                    mlFacing < 0 -> 0.66f
                     else -> if (abs(subjRx - 1f / 3f) < abs(subjRx - 2f / 3f)) 1f / 3f else 2f / 3f
                 }
-                val lookWeight = 0.5f + 0.5f * s.facingConf
+                val lookWeight = if (face != null) 1f else 0.5f + 0.5f * s.facingConf
                 bonus += 0.10f * lookWeight * exp(-sq(subjRx - lookTarget) / 0.03f)
                 // Tranh cat khop: mep duoi khung roi vao co/goi/co chan thi phat,
                 // roi vao nguc/eo/dui hoac het nguoi thi thuong

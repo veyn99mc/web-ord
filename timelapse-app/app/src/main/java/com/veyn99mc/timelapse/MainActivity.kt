@@ -626,6 +626,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         cancelZoomAnimation()
         khungZoomAnimator?.cancel()
+        lensZoomAnimator?.cancel()
         Choreographer.getInstance().removeFrameCallback(vortexPreviewFrameCallback)
         Choreographer.getInstance().removeFrameCallback(khungFrameCallback)
         analysisExecutor.shutdown()
@@ -1038,7 +1039,7 @@ class MainActivity : ComponentActivity() {
             for ((info, ratio) in sorted) {
                 val existing = stops.indexOfFirst { abs(it.ratio - ratio) < 0.15f }
                 val bindableId = info.id.takeIf { it in availableCameraIds }
-                val physId = if (bindableId == null && ratio > 1.4f) info.id else null
+                val physId = if (bindableId == null && (ratio > 1.4f || ratio < 0.85f)) info.id else null
                 if (existing < 0) {
                     stops.add(LensStop(ratio, lensLabel(ratio), bindableId, physId))
                 } else if (stops[existing].cameraId == null && bindableId != null) {
@@ -1098,8 +1099,6 @@ class MainActivity : ComponentActivity() {
             } catch (_: Exception) {
             }
         }
-        sb.append("---\nDang bind: cameraId=").append(boundCameraId ?: "-")
-            .append(" physicalId=").append(boundPhysicalId ?: "-")
         val report = sb.toString()
         try {
             android.util.Log.i("TimelapseCam", report)
@@ -1110,9 +1109,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showCameraDebugDialog() {
-        val report = cameraDebugReport.ifEmpty {
+        val base = cameraDebugReport.ifEmpty {
             "Chua quet xong camera. Chup man hinh nay gui lai nhe."
         }
+        // Trang thai bind THAT tai thoi diem mo dialog (v1.12 bao trong
+        // vi report dung luc quet, truoc khi bind xong)
+        val stop = lensStops.getOrNull(selectedLens)
+        val report = base + "\n---\nDang bind: cameraId=" + (boundCameraId ?: "-") +
+            " physicalId=" + (boundPhysicalId ?: "-") +
+            "\nPill: " + (stop?.label ?: "-") +
+            " ratio=" + String.format(Locale.US, "%.2f", boundLensRatio) +
+            " zoom=" + String.format(Locale.US, "%.2f", currentZoom)
         AlertDialog.Builder(this)
             .setTitle("Debug ống kính (chụp màn hình gửi mình)")
             .setMessage(report)
@@ -1137,9 +1144,85 @@ class MainActivity : ComponentActivity() {
      * thang ID vat ly cua ong; khong duoc thi am tham dung camera logical
      * + zoom so dung ti le cua ong do.
      */
+    private var lensZoomAnimator: ValueAnimator? = null
+
+    /**
+     * Bam pill ong kinh (v1.13): hieu ung zoom muot truoc, mo cam that sau
+     * (yeu cau nguoi dung: an 3.7x zoom ra roi moi mo cam tele; ve 0.6x
+     * zoom nguoc lai roi mo ultrawide ID vat ly). Zoom vao: phong preview
+     * dan toi dung khung ong dich roi chuyen ong, reset scale khong nhay.
+     * Zoom ra: chuyen ong truoc, preview dang phong to dung khung cu roi
+     * thu dan ve 1. Bam pill khac giua chung: huy va nham lai muc tieu.
+     */
     private fun applyLens(index: Int) {
         if (index !in lensStops.indices) return
+        if (recording || encoding) return
         if (mode == Mode.KHUNGDEP) exitKhungZoom(animated = false)
+        lensZoomAnimator?.cancel()
+        lensZoomAnimator = null
+        resetPreviewTransform()
+        val fromRatio = (boundLensRatio * currentZoom).coerceAtLeast(0.1f)
+        val toRatio = lensStops[index].ratio
+        val factor = toRatio / fromRatio
+        selectedLens = index
+        buildLensRow()
+        if (abs(factor - 1f) < 0.06f) {
+            switchLensNow(index)
+            return
+        }
+        if (factor > 1f) {
+            // Zoom vao: phong preview muot ~550ms roi mo ong dich
+            lensZoomAnimator = ValueAnimator.ofFloat(1f, factor).apply {
+                duration = 550
+                interpolator = android.view.animation.DecelerateInterpolator(1.4f)
+                addUpdateListener {
+                    val v = it.animatedValue as Float
+                    previewView.pivotX = previewView.width / 2f
+                    previewView.pivotY = previewView.height / 2f
+                    previewView.scaleX = v
+                    previewView.scaleY = v
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    private var cancelled = false
+                    override fun onAnimationCancel(a: android.animation.Animator) {
+                        cancelled = true
+                    }
+                    override fun onAnimationEnd(a: android.animation.Animator) {
+                        if (cancelled) return
+                        switchLensNow(index)
+                        resetPreviewTransform()
+                        if (mode == Mode.VORTEX && !recording) showVortexPreviewStatic()
+                    }
+                })
+                start()
+            }
+        } else {
+            // Zoom ra (ve 1x/0.6x ultrawide): mo ong rong truoc, preview
+            // giu khung cu bang scale 1/factor roi thu muot ve 1
+            switchLensNow(index)
+            lensZoomAnimator = ValueAnimator.ofFloat(1f / factor, 1f).apply {
+                duration = 550
+                interpolator = android.view.animation.DecelerateInterpolator(1.4f)
+                addUpdateListener {
+                    val v = it.animatedValue as Float
+                    previewView.pivotX = previewView.width / 2f
+                    previewView.pivotY = previewView.height / 2f
+                    previewView.scaleX = v
+                    previewView.scaleY = v
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(a: android.animation.Animator) {
+                        resetPreviewTransform()
+                        if (mode == Mode.VORTEX && !recording) showVortexPreviewStatic()
+                    }
+                })
+                start()
+            }
+        }
+    }
+
+    private fun switchLensNow(index: Int) {
+        if (index !in lensStops.indices) return
         selectedLens = index
         buildLensRow()
         val stop = lensStops[index]
@@ -1842,9 +1925,10 @@ class MainActivity : ComponentActivity() {
         hintText.text = readyHint()
         statsText.text = "Khung đẹp · $khungTargetLabel · chạm ✕ để về khung gốc"
 
-        val targetScale = min(
-            max(viewW / viewRect.width(), viewH / viewRect.height()), 3.2f
-        )
+        // FIT tron khung goi y trong man hinh, giu dung ti le khung
+        // (3:4 van la 3:4, thu vien den hai ben/tren duoi). v1.12 dung
+        // max() = fill man hinh nen zoom qua khung, cat mat canh khung.
+        val targetScale = min(viewW / viewRect.width(), viewH / viewRect.height())
         val pivotX = viewRect.centerX()
         val pivotY = viewRect.centerY()
         val targetTx = viewW / 2f - pivotX
