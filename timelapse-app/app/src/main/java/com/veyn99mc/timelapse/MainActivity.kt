@@ -8,7 +8,10 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.Configuration
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.RectF
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
@@ -43,6 +46,7 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
@@ -57,6 +61,7 @@ import androidx.camera.video.Recording
 import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import android.annotation.SuppressLint
+import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -66,6 +71,7 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.exp
@@ -96,8 +102,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var modeRow: LinearLayout
     private lateinit var vortexOptions: LinearLayout
     private lateinit var vortexSpeedRow: LinearLayout
+    private lateinit var smartFrameOverlay: SmartFrameOverlayView
+    private lateinit var btnExitFrame: TextView
 
-    private enum class Mode { TIMELAPSE, VORTEX }
+    private enum class Mode { TIMELAPSE, VORTEX, KHUNGDEP }
     private var mode = Mode.TIMELAPSE
 
     private var camera: Camera? = null
@@ -119,6 +127,44 @@ class MainActivity : ComponentActivity() {
     // Huong xuat video chot luc bam quay: doc 9:16 hay ngang 16:9
     private var vortexOutputLandscape = false
     private var vortexReturnAnimator: ValueAnimator? = null
+
+    // Che do Khung Dep: AI goi y mot khung crop tren preview, cham khung
+    // thi zoom muot toi khung do (KHONG chup), nguoi dung tu bam nut chup
+    // sau. Ba buoc tach rieng theo yeu cau nguoi dung.
+    private val analysisExecutor = Executors.newSingleThreadExecutor()
+    private var smartAnalyzer: SmartFrameAnalyzer? = null
+    // Khung goi y dang hien (chuan hoa 0..1 theo khung hien thi) va dich
+    private var khungTargetRect: RectF? = null
+    private var khungDisplayRect: RectF? = null
+    private var khungTargetLabel = ""
+    private var khungTargetScore = 0f
+    private var khungLastAcceptMs = 0L
+    // Da zoom vao khung goi y chua; khung da chot de crop khi chup
+    private var khungZoomed = false
+    private var khungLockedRect: RectF? = null
+    private var khungZoomAnimator: ValueAnimator? = null
+    private var khungCapturing = false
+    private var lastPhotoUri: Uri? = null
+    // Noi suy khung goi y theo vsync cho muot, khong nhay tung khung
+    private val khungFrameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (mode != Mode.KHUNGDEP) return
+            val target = khungTargetRect
+            if (target != null && !khungZoomed) {
+                val cur = khungDisplayRect ?: RectF(target)
+                val k = 0.16f // he so noi suy moi frame ~60Hz
+                cur.left += (target.left - cur.left) * k
+                cur.top += (target.top - cur.top) * k
+                cur.right += (target.right - cur.right) * k
+                cur.bottom += (target.bottom - cur.bottom) * k
+                khungDisplayRect = cur
+                smartFrameOverlay.frameRect = normalizedToViewRect(cur)
+                smartFrameOverlay.label = "Khung đẹp · $khungTargetLabel"
+                smartFrameOverlay.visibility = View.VISIBLE
+            }
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
 
     private var minZoom = 1f
     private var maxZoom = 1f
@@ -376,6 +422,10 @@ class MainActivity : ComponentActivity() {
         modeRow = findViewById(R.id.modeRow)
         vortexOptions = findViewById(R.id.vortexOptions)
         vortexSpeedRow = findViewById(R.id.vortexSpeedRow)
+        smartFrameOverlay = findViewById(R.id.smartFrameOverlay)
+        btnExitFrame = findViewById(R.id.btnExitFrame)
+        styleSideButton(btnExitFrame, false)
+        btnExitFrame.setOnClickListener { exitKhungZoom(animated = true) }
 
         previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
         // COMPATIBLE dung TextureView: view transform (rotation/scale) cua
@@ -393,7 +443,11 @@ class MainActivity : ComponentActivity() {
 
         btnRecord.setOnClickListener {
             if (encoding) return@setOnClickListener
-            if (mode == Mode.VORTEX) {
+            if (mode == Mode.KHUNGDEP) {
+                // Nut chup rieng: chi chup khi nguoi dung bam nut nay,
+                // cham khung goi y chi zoom, khong bao gio tu chup.
+                captureKhungPhoto()
+            } else if (mode == Mode.VORTEX) {
                 if (recording) stopVortexRecording(autoStop = false) else startVortexRecording()
             } else {
                 if (recording) stopRecording() else startRecording()
@@ -406,9 +460,10 @@ class MainActivity : ComponentActivity() {
             styleSideButton(btnGrid, gridOn)
         }
         thumbView.setOnClickListener {
-            val uri = lastVideoUri ?: return@setOnClickListener
+            val photoUri = lastPhotoUri
+            val uri = photoUri ?: lastVideoUri ?: return@setOnClickListener
             val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "video/mp4")
+                setDataAndType(uri, if (photoUri != null) "image/jpeg" else "video/mp4")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             try {
@@ -426,14 +481,14 @@ class MainActivity : ComponentActivity() {
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                    if (recording || encoding) return false
+                    if (recording || encoding || khungZoomed) return false
                     pinchHappened = true
                     cancelZoomAnimation()
                     return true
                 }
 
                 override fun onScale(detector: ScaleGestureDetector): Boolean {
-                    if (recording || encoding) return false
+                    if (recording || encoding || khungZoomed) return false
                     val newRatio = (currentZoom * detector.scaleFactor)
                         .coerceIn(minZoom, maxZoom)
                     currentZoom = newRatio
@@ -470,7 +525,9 @@ class MainActivity : ComponentActivity() {
                     val moved = abs(event.x - touchDownX) + abs(event.y - touchDownY)
                     val heldMs = System.currentTimeMillis() - touchDownMs
                     if (!pinchHappened && moved < dp(24) && heldMs < 350) {
-                        if (mode == Mode.VORTEX) {
+                        if (mode == Mode.KHUNGDEP) {
+                            handleKhungTap(event.x, event.y)
+                        } else if (mode == Mode.VORTEX) {
                             // Preview da phong/xoay: doi diem cham ve toa do
                             // PreviewView chua bien doi de lay net dung cho.
                             val cx = previewView.width / 2f
@@ -560,7 +617,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         cancelZoomAnimation()
+        khungZoomAnimator?.cancel()
         Choreographer.getInstance().removeFrameCallback(vortexPreviewFrameCallback)
+        Choreographer.getInstance().removeFrameCallback(khungFrameCallback)
+        analysisExecutor.shutdown()
         handler.removeCallbacksAndMessages(null)
         releaseWakeLock()
         super.onDestroy()
@@ -623,6 +683,20 @@ class MainActivity : ComponentActivity() {
         initialZoom: Float
     ) {
         val preview = Preview.Builder().apply {
+            if (mode == Mode.KHUNGDEP) {
+                // Khung Dep: preview 16:9 FILL_CENTER gan full man hinh,
+                // khung goi y tinh tren cung ti le nay.
+                setResolutionSelector(
+                    ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(
+                            AspectRatioStrategy(
+                                AspectRatio.RATIO_16_9,
+                                AspectRatioStrategy.FALLBACK_RULE_AUTO
+                            )
+                        )
+                        .build()
+                )
+            }
             if (mode == Mode.VORTEX) {
                 // Quay Xoay: nguon full khung 4:3; preview FIT_CENTER roi
                 // bien doi phong/xoay de hien dung khung crop doc 9:16.
@@ -715,6 +789,35 @@ class MainActivity : ComponentActivity() {
         } else null
         videoCapture = videoCap
 
+        // Phan tich khung truc tiep cho Khung Dep: anh nho 640x360,
+        // KEEP_ONLY_LATEST + throttle trong analyzer, chay thread nen.
+        val analysis: ImageAnalysis? = if (mode == Mode.KHUNGDEP) {
+            val analyzer = SmartFrameAnalyzer { suggestion ->
+                runOnUiThread { onKhungSuggestion(suggestion) }
+            }
+            smartAnalyzer = analyzer
+            ImageAnalysis.Builder()
+                .setResolutionSelector(
+                    ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(
+                            AspectRatioStrategy(
+                                AspectRatio.RATIO_16_9,
+                                AspectRatioStrategy.FALLBACK_RULE_AUTO
+                            )
+                        )
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                Size(640, 360),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                            )
+                        )
+                        .build()
+                )
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+                .also { it.setAnalyzer(analysisExecutor, analyzer) }
+        } else null
+
         val selector = if (targetCameraId != null) {
             CameraSelector.Builder()
                 .requireLensFacing(CameraSelector.LENS_FACING_BACK)
@@ -728,10 +831,19 @@ class MainActivity : ComponentActivity() {
 
         try {
             provider.unbindAll()
-            camera = if (videoCap != null) {
-                provider.bindToLifecycle(this, selector, preview, videoCap)
-            } else {
-                provider.bindToLifecycle(this, selector, preview, capture)
+            camera = when {
+                videoCap != null ->
+                    provider.bindToLifecycle(this, selector, preview, videoCap)
+                analysis != null -> try {
+                    provider.bindToLifecycle(this, selector, preview, capture, analysis)
+                } catch (_: Exception) {
+                    // May khong ghep duoc 3 use case o do phan giai nay:
+                    // bo phan tich, van chup duoc khung goc.
+                    provider.unbindAll()
+                    provider.bindToLifecycle(this, selector, preview, capture)
+                }
+                else ->
+                    provider.bindToLifecycle(this, selector, preview, capture)
             }
         } catch (e: Exception) {
             if (targetCameraId != null) {
@@ -896,6 +1008,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun applyLens(index: Int) {
         if (index !in lensStops.indices) return
+        if (mode == Mode.KHUNGDEP) exitKhungZoom(animated = false)
         selectedLens = index
         buildLensRow()
         val stop = lensStops[index]
@@ -1116,6 +1229,7 @@ class MainActivity : ComponentActivity() {
                 hintText.text = readyHint()
                 if (savedUri != null) {
                     lastVideoUri = savedUri
+                    lastPhotoUri = null
                     if (thumbBitmap != null) {
                         thumbView.setImageBitmap(thumbBitmap)
                         thumbView.visibility = View.VISIBLE
@@ -1210,14 +1324,26 @@ class MainActivity : ComponentActivity() {
 
     // ---------- Che do Quay Xoay ----------
 
-    private fun readyHint(): String = if (mode == Mode.VORTEX) {
-        "Để máy yên, bấm quay để xoay đúng 1 vòng 360°"
-    } else {
-        "Bấm để quay · chạm màn hình để lấy nét"
+    private fun readyHint(): String = when (mode) {
+        Mode.VORTEX -> "Để máy yên, bấm quay để xoay đúng 1 vòng 360°"
+        Mode.KHUNGDEP -> if (khungZoomed) {
+            "Đã zoom tới khung đẹp · bấm nút chụp khi sẵn sàng"
+        } else {
+            "Khung đẹp hiện trên màn hình · chạm vào khung để zoom tới"
+        }
+        Mode.TIMELAPSE -> "Bấm để quay · chạm màn hình để lấy nét"
     }
 
     private fun switchMode(newMode: Mode) {
         if (recording || encoding || mode == newMode) return
+        // Roi Khung Dep: bo zoom khung, an overlay, dung vong noi suy
+        if (mode == Mode.KHUNGDEP) {
+            exitKhungZoom(animated = false)
+            Choreographer.getInstance().removeFrameCallback(khungFrameCallback)
+            smartFrameOverlay.visibility = View.GONE
+            khungTargetRect = null
+            khungDisplayRect = null
+        }
         mode = newMode
         if (mode == Mode.VORTEX) {
             if (!vortexQualityChosen) {
@@ -1231,14 +1357,22 @@ class MainActivity : ComponentActivity() {
             resetPreviewTransform()
             previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
         }
+        if (mode == Mode.KHUNGDEP) {
+            Choreographer.getInstance().postFrameCallback(khungFrameCallback)
+        }
         buildModeRow()
         vortexOptions.visibility = if (mode == Mode.VORTEX) View.VISIBLE else View.GONE
-        titleText.text = if (mode == Mode.VORTEX) "QUAY XOÁY" else "TIMELAPSE"
-        subtitleText.text = if (mode == Mode.VORTEX) {
-            "Xoay đúng 1 vòng 360°, máy để yên"
-        } else {
-            "Tự giãn khung hình kiểu iPhone"
+        titleText.text = when (mode) {
+            Mode.VORTEX -> "QUAY XOÁY"
+            Mode.KHUNGDEP -> "KHUNG ĐẸP"
+            Mode.TIMELAPSE -> "TIMELAPSE"
         }
+        subtitleText.text = when (mode) {
+            Mode.VORTEX -> "Xoay đúng 1 vòng 360°, máy để yên"
+            Mode.KHUNGDEP -> "AI gợi ý khung đẹp, chạm khung để zoom"
+            Mode.TIMELAPSE -> "Tự giãn khung hình kiểu iPhone"
+        }
+        updateRecordButton()
         statsText.text = "Sẵn sàng"
         hintText.text = readyHint()
         if (mode == Mode.VORTEX && !audioPermissionAsked &&
@@ -1410,6 +1544,7 @@ class MainActivity : ComponentActivity() {
                 hintText.text = readyHint()
                 if (savedUri != null) {
                     lastVideoUri = savedUri
+                    lastPhotoUri = null
                     if (thumbBitmap != null) {
                         thumbView.setImageBitmap(thumbBitmap)
                         thumbView.visibility = View.VISIBLE
@@ -1434,9 +1569,348 @@ class MainActivity : ComponentActivity() {
         }.start()
     }
 
+
+    // ---------- Che do Khung Dep (AI goi y khung) ----------
+    // Luong ba buoc tach rieng theo yeu cau nguoi dung:
+    // 1) Khung goi y hien thang tren preview.
+    // 2) Cham vao khung = zoom muot toi khung do, TUYET DOI khong chup.
+    // 3) Nguoi dung tu bam nut chup khi san sang, anh crop theo khung.
+
+    /**
+     * Nhan goi y tu analyzer (thread nen -> da chuyen ve main).
+     * Hysteresis: khung moi chi thay khung cu khi diem hon ro (>10%)
+     * hoac khung cu da cu (>1,2s) va khung moi lech han, tranh khung
+     * nhay lung tung tung khung hinh. Cap nhat dich toi da ~2 lan/giay,
+     * khung hien thi noi suy muot theo vsync trong khungFrameCallback.
+     */
+    private fun onKhungSuggestion(suggestion: SmartFrameAnalyzer.Suggestion) {
+        if (mode != Mode.KHUNGDEP || khungZoomed || khungCapturing) return
+        val now = System.currentTimeMillis()
+        val current = khungTargetRect
+        if (current != null) {
+            if (now - khungLastAcceptMs < 450) return
+            val iou = rectIou(current, suggestion.rect)
+            val clearlyBetter = suggestion.score > khungTargetScore * 1.10f
+            val stale = now - khungLastAcceptMs > 1200 && iou < 0.45f
+            if (!clearlyBetter && !stale && iou > 0.40f) {
+                // Khung cu van tot: chi truot dich nhe theo canh moi
+                khungTargetRect = RectF(
+                    current.left + (suggestion.rect.left - current.left) * 0.35f,
+                    current.top + (suggestion.rect.top - current.top) * 0.35f,
+                    current.right + (suggestion.rect.right - current.right) * 0.35f,
+                    current.bottom + (suggestion.rect.bottom - current.bottom) * 0.35f
+                )
+                khungLastAcceptMs = now
+                return
+            }
+        }
+        khungTargetRect = RectF(suggestion.rect)
+        khungTargetLabel = suggestion.aspectLabel
+        khungTargetScore = suggestion.score
+        khungLastAcceptMs = now
+        if (khungDisplayRect == null) khungDisplayRect = RectF(suggestion.rect)
+    }
+
+    private fun rectIou(a: RectF, b: RectF): Float {
+        val left = max(a.left, b.left)
+        val top = max(a.top, b.top)
+        val right = min(a.right, b.right)
+        val bottom = min(a.bottom, b.bottom)
+        if (right <= left || bottom <= top) return 0f
+        val inter = (right - left) * (bottom - top)
+        val union = a.width() * a.height() + b.width() * b.height() - inter
+        return if (union > 0f) inter / union else 0f
+    }
+
+    /**
+     * Doi toa do chuan hoa (theo khung hien thi 16:9) sang toa do view,
+     * tinh ca phan FILL_CENTER cat mep khi ti le man hinh khac 16:9.
+     */
+    private fun normalizedToViewRect(rect: RectF): RectF {
+        val viewW = previewView.width.toFloat()
+        val viewH = previewView.height.toFloat()
+        if (viewW <= 0f || viewH <= 0f) return RectF()
+        val aspect = previewDisplayAspect
+        val dispW: Float
+        val dispH: Float
+        if (viewW / viewH > aspect) {
+            dispW = viewW
+            dispH = viewW / aspect
+        } else {
+            dispH = viewH
+            dispW = viewH * aspect
+        }
+        val originX = (viewW - dispW) / 2f
+        val originY = (viewH - dispH) / 2f
+        return RectF(
+            originX + rect.left * dispW,
+            originY + rect.top * dispH,
+            originX + rect.right * dispW,
+            originY + rect.bottom * dispH
+        )
+    }
+
+    /**
+     * Cham man hinh o Khung Dep. Cham trong khung goi y = zoom toi khung
+     * (chi zoom, khong chup). Cham ngoai khung = lay net nhu thuong.
+     * Da zoom roi thi cham = lay net tai diem do (doi nguoc transform).
+     */
+    private fun handleKhungTap(x: Float, y: Float) {
+        if (khungCapturing) return
+        if (khungZoomed) {
+            // Doi diem cham ve toa do preview chua bien doi de lay net dung
+            val scale = previewView.scaleX
+            val pivotX = previewView.pivotX
+            val pivotY = previewView.pivotY
+            val srcX = pivotX + (x - previewView.translationX - pivotX) / scale
+            val srcY = pivotY + (y - previewView.translationY - pivotY) / scale
+            focusAt(srcX, srcY)
+            return
+        }
+        val display = khungDisplayRect
+        if (display != null) {
+            val viewRect = normalizedToViewRect(display)
+            if (viewRect.contains(x, y)) {
+                zoomToKhungFrame(RectF(display))
+                return
+            }
+        }
+        focusAt(x, y)
+    }
+
+    /**
+     * Zoom preview muot toi khung goi y bang transform (scale + dich tam
+     * khung ve tam man hinh) trong ~600ms. Anh chup that van la khung
+     * day du phan giai roi crop dung vung nay, nen chat luong giu nguyen.
+     * Buoc nay CHI zoom, khong chup anh.
+     */
+    private fun zoomToKhungFrame(rect: RectF) {
+        val viewW = previewView.width.toFloat()
+        val viewH = previewView.height.toFloat()
+        if (viewW <= 0f || viewH <= 0f) return
+        val viewRect = normalizedToViewRect(rect)
+        if (viewRect.width() < 24f || viewRect.height() < 24f) return
+        khungLockedRect = RectF(rect)
+        khungZoomed = true
+        smartFrameOverlay.visibility = View.GONE
+        btnExitFrame.visibility = View.VISIBLE
+        hintText.text = readyHint()
+        statsText.text = "Khung đẹp · $khungTargetLabel · chạm ✕ để về khung gốc"
+
+        val targetScale = min(
+            max(viewW / viewRect.width(), viewH / viewRect.height()), 3.2f
+        )
+        val pivotX = viewRect.centerX()
+        val pivotY = viewRect.centerY()
+        val targetTx = viewW / 2f - pivotX
+        val targetTy = viewH / 2f - pivotY
+        previewView.pivotX = pivotX
+        previewView.pivotY = pivotY
+        animatePreviewTransform(
+            fromScale = previewView.scaleX, toScale = targetScale,
+            fromTx = previewView.translationX, toTx = targetTx,
+            fromTy = previewView.translationY, toTy = targetTy
+        )
+    }
+
+    /** Thoat zoom khung, ve khung goc muot; khung goi y hien lai. */
+    private fun exitKhungZoom(animated: Boolean) {
+        khungZoomAnimator?.cancel()
+        khungZoomAnimator = null
+        if (!khungZoomed && previewView.scaleX == 1f) {
+            btnExitFrame.visibility = View.GONE
+            return
+        }
+        khungZoomed = false
+        khungLockedRect = null
+        btnExitFrame.visibility = View.GONE
+        if (mode == Mode.KHUNGDEP) {
+            hintText.text = readyHint()
+            statsText.text = "Sẵn sàng"
+        }
+        if (!animated) {
+            previewView.scaleX = 1f
+            previewView.scaleY = 1f
+            previewView.translationX = 0f
+            previewView.translationY = 0f
+            return
+        }
+        animatePreviewTransform(
+            fromScale = previewView.scaleX, toScale = 1f,
+            fromTx = previewView.translationX, toTx = 0f,
+            fromTy = previewView.translationY, toTy = 0f
+        )
+    }
+
+    private fun animatePreviewTransform(
+        fromScale: Float, toScale: Float,
+        fromTx: Float, toTx: Float,
+        fromTy: Float, toTy: Float
+    ) {
+        khungZoomAnimator?.cancel()
+        khungZoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 600
+            interpolator = android.view.animation.DecelerateInterpolator(1.6f)
+            addUpdateListener {
+                val t = it.animatedValue as Float
+                val scale = fromScale + (toScale - fromScale) * t
+                previewView.scaleX = scale
+                previewView.scaleY = scale
+                previewView.translationX = fromTx + (toTx - fromTx) * t
+                previewView.translationY = fromTy + (toTy - fromTy) * t
+            }
+            start()
+        }
+    }
+
+    /**
+     * Nut chup o Khung Dep: chup khung day du phan giai, neu dang zoom
+     * vao khung goi y thi crop dung vung do roi luu Pictures/KhungDep.
+     * Chua zoom thi luu anh khung goc.
+     */
+    private fun captureKhungPhoto() {
+        if (khungCapturing || encoding) return
+        val capture = imageCapture
+        if (capture == null) {
+            Toast.makeText(this, "Camera chưa sẵn sàng", Toast.LENGTH_SHORT).show()
+            return
+        }
+        khungCapturing = true
+        val cropRect = if (khungZoomed) khungLockedRect?.let { RectF(it) } else null
+        val rawFile = File(cacheDir, "khung_raw.jpg").apply { delete() }
+        previewView.display?.let { capture.targetRotation = it.rotation }
+        val options = ImageCapture.OutputFileOptions.Builder(rawFile).build()
+        capture.takePicture(
+            options,
+            ContextCompat.getMainExecutor(this),
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    processKhungPhoto(rawFile, cropRect)
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    khungCapturing = false
+                    Toast.makeText(
+                        this@MainActivity, "Chụp thất bại, thử lại nhé",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        )
+    }
+
+    private fun processKhungPhoto(rawFile: File, cropRect: RectF?) {
+        Thread {
+            var savedUri: Uri? = null
+            var thumb: Bitmap? = null
+            try {
+                var bitmap = BitmapFactory.decodeFile(rawFile.absolutePath)
+                if (bitmap != null) {
+                    // Xoay anh ve dung huong hien thi theo EXIF
+                    val rotation = try {
+                        when (ExifInterface(rawFile.absolutePath).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL
+                        )) {
+                            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                            else -> 0f
+                        }
+                    } catch (_: Exception) {
+                        0f
+                    }
+                    if (rotation != 0f) {
+                        val matrix = Matrix().apply { postRotate(rotation) }
+                        val rotated = Bitmap.createBitmap(
+                            bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
+                        )
+                        if (rotated !== bitmap) bitmap.recycle()
+                        bitmap = rotated
+                    }
+                    // Crop dung vung khung goi y o do phan giai goc
+                    if (cropRect != null) {
+                        val x = (cropRect.left * bitmap.width).toInt()
+                            .coerceIn(0, bitmap.width - 1)
+                        val y = (cropRect.top * bitmap.height).toInt()
+                            .coerceIn(0, bitmap.height - 1)
+                        val w = (cropRect.width() * bitmap.width).toInt()
+                            .coerceIn(1, bitmap.width - x)
+                        val h = (cropRect.height() * bitmap.height).toInt()
+                            .coerceIn(1, bitmap.height - y)
+                        val cropped = Bitmap.createBitmap(bitmap, x, y, w, h)
+                        if (cropped !== bitmap) bitmap.recycle()
+                        bitmap = cropped
+                    }
+                    thumb = Bitmap.createScaledBitmap(
+                        bitmap,
+                        max(1, bitmap.width / 8), max(1, bitmap.height / 8), true
+                    )
+                    savedUri = savePhotoToMediaStore(bitmap)
+                    bitmap.recycle()
+                }
+            } catch (_: Exception) {
+            }
+            rawFile.delete()
+            runOnUiThread {
+                khungCapturing = false
+                if (savedUri != null) {
+                    lastPhotoUri = savedUri
+                    if (thumb != null) {
+                        thumbView.setImageBitmap(thumb)
+                        thumbView.visibility = View.VISIBLE
+                    }
+                    Toast.makeText(
+                        this,
+                        if (cropRect != null) {
+                            "Đã lưu ảnh khung đẹp vào Pictures/KhungDep"
+                        } else {
+                            "Đã lưu ảnh vào Pictures/KhungDep"
+                        },
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(
+                        this, "Lưu ảnh thất bại, thử lại nhé", Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun savePhotoToMediaStore(bitmap: Bitmap): Uri? {
+        val name = "KhungDep_" +
+            SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/KhungDep")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val resolver = contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return null
+        return try {
+            resolver.openOutputStream(uri)?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
+            } ?: return null
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            uri
+        } catch (_: Exception) {
+            try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+            null
+        }
+    }
+
     private fun buildModeRow() {
         modeRow.removeAllViews()
-        listOf(Mode.TIMELAPSE to "TIMELAPSE", Mode.VORTEX to "QUAY XOÁY")
+        listOf(
+            Mode.TIMELAPSE to "TIMELAPSE",
+            Mode.VORTEX to "QUAY XOÁY",
+            Mode.KHUNGDEP to "KHUNG ĐẸP"
+        )
             .forEach { (m, label) ->
                 val pill = makePill(label, mode == m, small = true)
                 pill.setOnClickListener { switchMode(m) }
@@ -1496,7 +1970,10 @@ class MainActivity : ComponentActivity() {
             params.height = dp(62)
             recordInner.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#FF3B30"))
+                setColor(
+                    if (mode == Mode.KHUNGDEP) Color.WHITE
+                    else Color.parseColor("#FF3B30")
+                )
             }
         }
         recordInner.layoutParams = params
@@ -1509,6 +1986,7 @@ class MainActivity : ComponentActivity() {
             pill.setOnClickListener {
                 if (recording || encoding || use4k == is4k) return@setOnClickListener
                 use4k = is4k
+                if (mode == Mode.KHUNGDEP) exitKhungZoom(animated = false)
                 if (mode == Mode.VORTEX) vortexQualityChosen = true
                 buildResolutionRow()
                 // startCamera bind lai dung ong kinh dang chon
